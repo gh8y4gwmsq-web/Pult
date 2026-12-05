@@ -1,0 +1,6 @@
+{
+  "name": "SamsungRemote (iOS SwiftUI)",
+  "description": "Native Swift 6 / SwiftUI remote control app for Samsung 55\" Crystal UHD 4K DU8000 (UE55DU8000UXCE, Tizen OS 8.0) with XcodeGen and GitHub Actions IPA workflow.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

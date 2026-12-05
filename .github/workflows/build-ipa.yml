@@ -1,0 +1,90 @@
+name: Build Unsigned iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ipa:
+    name: Build SamsungRemote.ipa
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect Xcode and SDK environment
+        run: |
+          xcode-select -p
+          xcodebuild -version
+          swift --version
+          xcodebuild -showsdks
+
+      - name: Install XcodeGen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project
+        run: |
+          xcodegen generate --spec project.yml
+          ls -la SamsungRemote.xcodeproj
+
+      - name: Build Release .app (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project SamsungRemote.xcodeproj \
+            -scheme SamsungRemote \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ONLY_ACTIVE_ARCH=NO \
+            clean build
+
+      - name: Package SamsungRemote.ipa
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/SamsungRemote.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Error: Built .app bundle not found at $APP_PATH"
+            find build -maxdepth 5 -name "*.app"
+            exit 1
+          fi
+
+          rm -rf build/ipa Payload SamsungRemote.ipa
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/SamsungRemote.app
+
+          # Remove extraneous code signature stubs if present
+          rm -rf build/ipa/Payload/SamsungRemote.app/_CodeSignature
+
+          (cd build/ipa && zip -qry ../../SamsungRemote.ipa Payload)
+          ls -lh SamsungRemote.ipa
+          unzip -l SamsungRemote.ipa | head -n 30
+
+      - name: Upload SamsungRemote.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SamsungRemote-ipa
+          path: SamsungRemote.ipa
+          if-no-files-found: error
+          retention-days: 30
