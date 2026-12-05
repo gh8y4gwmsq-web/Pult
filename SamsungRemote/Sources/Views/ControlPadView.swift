@@ -18,7 +18,7 @@ struct ControlPadView: View {
                         .transition(.scale(scale: 0.96).combined(with: .opacity))
                 }
             }
-            .frame(height: 224)
+            .frame(height: 228)
             .animation(.spring(response: 0.32, dampingFraction: 0.82), value: mode)
         }
     }
@@ -40,14 +40,23 @@ struct ControlPadView: View {
                     }
                     .foregroundStyle(isSelected ? .white : .white.opacity(0.56))
                     .frame(maxWidth: .infinity)
-                    .frame(height: 30)
+                    .frame(height: 31)
                     .background {
                         if isSelected {
                             Capsule()
-                                .fill(Color.white.opacity(0.16))
+                                .fill(
+                                    LinearGradient(
+                                        colors: [
+                                            Color.white.opacity(0.22),
+                                            GlassPalette.accentCyan.opacity(0.14)
+                                        ],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
+                                )
                                 .overlay {
                                     Capsule()
-                                        .strokeBorder(GlassPalette.specularStroke, lineWidth: 0.8)
+                                        .strokeBorder(GlassPalette.specularStroke, lineWidth: 0.9)
                                 }
                         }
                     }
@@ -56,115 +65,162 @@ struct ControlPadView: View {
             }
         }
         .padding(3)
-        .frame(width: 212)
-        .liquidGlass(in: Capsule(), tint: Color.white.opacity(0.04), shadowRadius: 8)
+        .frame(width: 218)
+        .liquidGlass(in: Capsule(), tint: Color.white.opacity(0.04), shadowRadius: 10)
     }
 }
 
-// MARK: - Circular D-Pad
+// MARK: - Circular Liquid Glass D-Pad
 
 private struct DPadRingView: View {
     let onKey: (RemoteKey, Bool) -> Void
 
     var body: some View {
         ZStack {
+            // Outer glass bezel
             Circle()
                 .fill(.ultraThinMaterial)
                 .overlay {
                     Circle().fill(
                         RadialGradient(
                             colors: [
-                                Color.white.opacity(0.02),
-                                Color.white.opacity(0.085)
+                                Color.black.opacity(0.18),
+                                Color.white.opacity(0.065),
+                                Color.white.opacity(0.11)
                             ],
                             center: .center,
-                            startRadius: 36,
-                            endRadius: 112
+                            startRadius: 38,
+                            endRadius: 114
                         )
                     )
                 }
                 .overlay {
-                    Circle().strokeBorder(GlassPalette.specularStroke, lineWidth: 1.1)
+                    Circle()
+                        .strokeBorder(
+                            AngularGradient(
+                                colors: [
+                                    Color.white.opacity(0.45),
+                                    Color.white.opacity(0.08),
+                                    GlassPalette.accentCyan.opacity(0.28),
+                                    Color.white.opacity(0.07),
+                                    Color.white.opacity(0.45)
+                                ],
+                                center: .center
+                            ),
+                            lineWidth: 1.25
+                        )
                 }
-                .shadow(color: .black.opacity(0.5), radius: 22, x: 0, y: 12)
+                .shadow(color: .black.opacity(0.55), radius: 24, x: 0, y: 12)
+
+            // Recessed inner ring groove
+            Circle()
+                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+                .frame(width: 114, height: 114)
+
+            // Subtle cardinal tick marks
+            ForEach(0..<4, id: \.self) { index in
+                Capsule()
+                    .fill(Color.white.opacity(0.14))
+                    .frame(width: 14, height: 2)
+                    .offset(x: 98)
+                    .rotationEffect(.degrees(Double(index) * 90 + 45))
+            }
 
             // Up
             RepeatableGlassControl(
                 shape: Capsule(),
                 showGlassChrome: false,
+                pressedColor: GlassPalette.accentCyan.opacity(0.24),
                 accessibilityLabel: "Вверх",
                 action: { onKey(.up, false) }
             ) {
                 Image(systemName: "chevron.up")
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.88))
-                    .frame(width: 84, height: 56)
+                    .font(.system(size: 19, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .frame(width: 86, height: 56)
             }
-            .offset(y: -78)
+            .offset(y: -80)
 
             // Down
             RepeatableGlassControl(
                 shape: Capsule(),
                 showGlassChrome: false,
+                pressedColor: GlassPalette.accentCyan.opacity(0.24),
                 accessibilityLabel: "Вниз",
                 action: { onKey(.down, false) }
             ) {
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.88))
-                    .frame(width: 84, height: 56)
+                    .font(.system(size: 19, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .frame(width: 86, height: 56)
             }
-            .offset(y: 78)
+            .offset(y: 80)
 
             // Left
             RepeatableGlassControl(
                 shape: Capsule(),
                 showGlassChrome: false,
+                pressedColor: GlassPalette.accentCyan.opacity(0.24),
                 accessibilityLabel: "Влево",
                 action: { onKey(.left, false) }
             ) {
                 Image(systemName: "chevron.left")
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.88))
-                    .frame(width: 56, height: 84)
+                    .font(.system(size: 19, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .frame(width: 56, height: 86)
             }
-            .offset(x: -78)
+            .offset(x: -80)
 
             // Right
             RepeatableGlassControl(
                 shape: Capsule(),
                 showGlassChrome: false,
+                pressedColor: GlassPalette.accentCyan.opacity(0.24),
                 accessibilityLabel: "Вправо",
                 action: { onKey(.right, false) }
             ) {
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.88))
-                    .frame(width: 56, height: 84)
+                    .font(.system(size: 19, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .frame(width: 56, height: 86)
             }
-            .offset(x: 78)
+            .offset(x: 80)
 
-            // Center OK
+            // Center OK crystal disc
             Button {
                 onKey(.enter, true)
             } label: {
-                Text("OK")
-                    .font(.system(size: 16, weight: .bold, design: .rounded))
-                    .tracking(0.8)
-                    .foregroundStyle(.white)
-                    .frame(width: 84, height: 84)
+                ZStack {
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [
+                                    GlassPalette.accentCyan.opacity(0.24),
+                                    Color.white.opacity(0.06)
+                                ],
+                                center: .topLeading,
+                                startRadius: 6,
+                                endRadius: 54
+                            )
+                        )
+                    Text("OK")
+                        .font(.system(size: 16, weight: .bold, design: .rounded))
+                        .tracking(1.0)
+                        .foregroundStyle(.white)
+                }
+                .frame(width: 86, height: 86)
             }
             .buttonStyle(
                 LiquidGlassButtonStyle(
                     shape: Circle(),
                     tint: Color.white.opacity(0.11),
-                    pressedTint: GlassPalette.accentCyan.opacity(0.32),
+                    pressedTint: GlassPalette.accentCyan.opacity(0.36),
                     strokeOpacity: 1.0
                 )
             )
             .accessibilityLabel("OK / Выбрать")
         }
-        .frame(width: 224, height: 224)
+        .frame(width: 228, height: 228)
     }
 }
 
@@ -183,34 +239,45 @@ private struct TouchTrackpadView: View {
                 .fill(.ultraThinMaterial)
                 .overlay {
                     RoundedRectangle(cornerRadius: 34, style: .continuous)
-                        .fill(Color.white.opacity(0.045))
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(0.08),
+                                    Color.white.opacity(0.025),
+                                    GlassPalette.accentCyan.opacity(0.05)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
                 }
                 .overlay {
                     TrackpadDotGrid()
-                        .opacity(0.18)
+                        .opacity(0.22)
                         .clipShape(RoundedRectangle(cornerRadius: 34, style: .continuous))
                 }
                 .overlay {
                     if let touchPoint {
                         Circle()
-                            .fill(GlassPalette.accentCyan.opacity(0.24))
-                            .frame(width: 68, height: 68)
-                            .blur(radius: 18)
+                            .fill(GlassPalette.accentCyan.opacity(0.30))
+                            .frame(width: 78, height: 78)
+                            .blur(radius: 20)
                             .position(touchPoint)
                             .allowsHitTesting(false)
                     }
                 }
                 .overlay {
                     RoundedRectangle(cornerRadius: 34, style: .continuous)
-                        .strokeBorder(GlassPalette.specularStroke, lineWidth: 1.1)
+                        .strokeBorder(GlassPalette.specularStroke, lineWidth: 1.15)
                 }
-                .shadow(color: .black.opacity(0.45), radius: 18, x: 0, y: 10)
+                .shadow(color: .black.opacity(0.48), radius: 20, x: 0, y: 10)
 
             // Direction / tap transient indicator
             if let feedbackSymbol {
                 Image(systemName: feedbackSymbol)
-                    .font(.system(size: 30, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.85))
+                    .font(.system(size: 32, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .shadow(color: GlassPalette.accentCyan.opacity(0.45), radius: 10)
                     .transition(.scale(scale: 0.7).combined(with: .opacity))
                     .allowsHitTesting(false)
             }
@@ -218,15 +285,15 @@ private struct TouchTrackpadView: View {
             // Bottom subtle hint
             VStack {
                 Spacer()
-                HStack(spacing: 12) {
-                    Label("Свайп — навигация", systemImage: "arrow.up.and.down.and.arrow.left.and.right")
+                HStack(spacing: 10) {
+                    Label("Свайп — курсор", systemImage: "arrow.up.and.down.and.arrow.left.and.right")
                     Text("•")
                     Text("Тап — OK")
                     Text("•")
                     Text("2 пальца — Назад")
                 }
                 .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(.white.opacity(0.38))
+                .foregroundStyle(.white.opacity(0.42))
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
                 .padding(.horizontal, 14)
@@ -254,7 +321,7 @@ private struct TouchTrackpadView: View {
             .clipShape(RoundedRectangle(cornerRadius: 34, style: .continuous))
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 224)
+        .frame(height: 228)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Сенсорный трекпад управления телевизором")
     }

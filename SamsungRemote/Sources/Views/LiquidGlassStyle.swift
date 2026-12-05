@@ -1,21 +1,24 @@
 import SwiftUI
 
 enum GlassPalette {
-    static let canvasTop = Color(red: 0.035, green: 0.043, blue: 0.067)
-    static let canvasBottom = Color(red: 0.015, green: 0.018, blue: 0.028)
+    static let canvasTop = Color(red: 0.028, green: 0.036, blue: 0.064)
+    static let canvasMid = Color(red: 0.018, green: 0.022, blue: 0.038)
+    static let canvasBottom = Color(red: 0.008, green: 0.010, blue: 0.018)
+
     static let surfaceTint = Color.white.opacity(0.055)
-    static let surfaceElevated = Color.white.opacity(0.095)
-    static let accentCyan = Color(red: 0.32, green: 0.76, blue: 1.0)
-    static let onlineGreen = Color(red: 0.24, green: 0.89, blue: 0.57)
+    static let surfaceElevated = Color.white.opacity(0.105)
+    static let accentCyan = Color(red: 0.31, green: 0.78, blue: 1.0)
+    static let accentIndigo = Color(red: 0.38, green: 0.44, blue: 0.98)
+    static let onlineGreen = Color(red: 0.24, green: 0.90, blue: 0.58)
     static let warningAmber = Color(red: 1.0, green: 0.74, blue: 0.28)
-    static let dangerRose = Color(red: 1.0, green: 0.36, blue: 0.42)
+    static let dangerRose = Color(red: 1.0, green: 0.36, blue: 0.44)
 
     static let specularStroke = LinearGradient(
         colors: [
-            Color.white.opacity(0.32),
-            Color.white.opacity(0.09),
-            Color.white.opacity(0.04),
-            Color.white.opacity(0.18)
+            Color.white.opacity(0.44),
+            Color.white.opacity(0.11),
+            Color.white.opacity(0.03),
+            Color.white.opacity(0.22)
         ],
         startPoint: .topLeading,
         endPoint: .bottomTrailing
@@ -23,8 +26,8 @@ enum GlassPalette {
 
     static let topGlint = LinearGradient(
         colors: [
-            Color.white.opacity(0.14),
-            Color.white.opacity(0.02),
+            Color.white.opacity(0.17),
+            Color.white.opacity(0.035),
             Color.clear
         ],
         startPoint: .top,
@@ -50,10 +53,10 @@ struct LiquidGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
             }
             .overlay {
                 shape
-                    .strokeBorder(GlassPalette.specularStroke, lineWidth: 1)
+                    .strokeBorder(GlassPalette.specularStroke, lineWidth: 1.05)
                     .opacity(strokeOpacity)
             }
-            .shadow(color: Color.black.opacity(0.42), radius: shadowRadius, x: 0, y: shadowRadius * 0.55)
+            .shadow(color: Color.black.opacity(0.48), radius: shadowRadius, x: 0, y: shadowRadius * 0.55)
     }
 }
 
@@ -84,7 +87,7 @@ struct LiquidGlassButtonStyle<S: InsettableShape>: ButtonStyle {
     init(
         shape: S,
         tint: Color = GlassPalette.surfaceTint,
-        pressedTint: Color = Color.white.opacity(0.16),
+        pressedTint: Color = Color.white.opacity(0.18),
         strokeOpacity: Double = 1.0
     ) {
         self.shape = shape
@@ -99,10 +102,11 @@ struct LiquidGlassButtonStyle<S: InsettableShape>: ButtonStyle {
             .liquidGlass(
                 in: shape,
                 tint: configuration.isPressed ? pressedTint : tint,
-                strokeOpacity: configuration.isPressed ? min(strokeOpacity * 1.4, 1.0) : strokeOpacity,
-                shadowRadius: configuration.isPressed ? 6 : 12
+                strokeOpacity: configuration.isPressed ? min(strokeOpacity * 1.45, 1.0) : strokeOpacity,
+                shadowRadius: configuration.isPressed ? 6 : 13
             )
-            .scaleEffect(configuration.isPressed ? 0.935 : 1.0)
+            .brightness(configuration.isPressed ? 0.05 : 0)
+            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
             .animation(.spring(response: 0.2, dampingFraction: 0.72), value: configuration.isPressed)
     }
 }
@@ -111,6 +115,7 @@ struct LiquidGlassButtonStyle<S: InsettableShape>: ButtonStyle {
 struct RepeatableGlassControl<Label: View, S: Shape>: View {
     let shape: S
     let showGlassChrome: Bool
+    let pressedColor: Color
     let accessibilityLabel: String
     let action: () -> Void
     @ViewBuilder let label: () -> Label
@@ -121,12 +126,14 @@ struct RepeatableGlassControl<Label: View, S: Shape>: View {
     init(
         shape: S,
         showGlassChrome: Bool = true,
+        pressedColor: Color = Color.white.opacity(0.16),
         accessibilityLabel: String,
         action: @escaping () -> Void,
         @ViewBuilder label: @escaping () -> Label
     ) {
         self.shape = shape
         self.showGlassChrome = showGlassChrome
+        self.pressedColor = pressedColor
         self.accessibilityLabel = accessibilityLabel
         self.action = action
         self.label = label
@@ -139,10 +146,10 @@ struct RepeatableGlassControl<Label: View, S: Shape>: View {
                 if showGlassChrome {
                     ZStack {
                         shape.fill(.ultraThinMaterial)
-                        shape.fill(isPressed ? Color.white.opacity(0.18) : GlassPalette.surfaceTint)
+                        shape.fill(isPressed ? pressedColor : GlassPalette.surfaceTint)
                     }
                 } else {
-                    shape.fill(isPressed ? Color.white.opacity(0.14) : Color.clear)
+                    shape.fill(isPressed ? pressedColor : Color.clear)
                 }
             }
             .overlay {
@@ -197,42 +204,66 @@ struct RepeatableGlassControl<Label: View, S: Shape>: View {
 struct AmbientBackdropView: View {
     let status: ConnectionStatus
 
-    private var glowColor: Color {
+    private var primaryGlow: Color {
         switch status {
         case .connected:
-            return GlassPalette.accentCyan.opacity(0.22)
+            return GlassPalette.accentCyan.opacity(0.24)
         case .awaitingApproval, .wakingUp, .reconnecting:
-            return GlassPalette.warningAmber.opacity(0.19)
+            return GlassPalette.warningAmber.opacity(0.22)
         case .unauthorized:
-            return GlassPalette.dangerRose.opacity(0.20)
+            return GlassPalette.dangerRose.opacity(0.22)
         case .connecting:
-            return GlassPalette.accentCyan.opacity(0.12)
+            return GlassPalette.accentCyan.opacity(0.15)
         case .disconnected:
-            return Color(red: 0.35, green: 0.45, blue: 0.72).opacity(0.12)
+            return Color(red: 0.32, green: 0.42, blue: 0.72).opacity(0.14)
+        }
+    }
+
+    private var secondaryGlow: Color {
+        switch status {
+        case .connected:
+            return GlassPalette.accentIndigo.opacity(0.18)
+        case .awaitingApproval, .wakingUp, .reconnecting:
+            return Color(red: 0.88, green: 0.44, blue: 0.20).opacity(0.14)
+        case .unauthorized:
+            return Color(red: 0.65, green: 0.15, blue: 0.35).opacity(0.14)
+        default:
+            return GlassPalette.accentIndigo.opacity(0.11)
         }
     }
 
     var body: some View {
         ZStack {
             LinearGradient(
-                colors: [GlassPalette.canvasTop, GlassPalette.canvasBottom],
+                colors: [GlassPalette.canvasTop, GlassPalette.canvasMid, GlassPalette.canvasBottom],
                 startPoint: .top,
                 endPoint: .bottom
             )
 
+            // Top aurora bloom
             RadialGradient(
-                colors: [glowColor, Color.clear],
-                center: UnitPoint(x: 0.5, y: 0.08),
-                startRadius: 20,
-                endRadius: 340
+                colors: [primaryGlow, Color.clear],
+                center: UnitPoint(x: 0.25, y: 0.06),
+                startRadius: 24,
+                endRadius: 360
             )
-            .animation(.easeInOut(duration: 0.65), value: status)
+            .animation(.easeInOut(duration: 0.7), value: status)
 
+            // Mid-lower refractive counter-orb
             RadialGradient(
-                colors: [Color.white.opacity(0.035), Color.clear],
-                center: UnitPoint(x: 0.85, y: 0.82),
+                colors: [secondaryGlow, Color.clear],
+                center: UnitPoint(x: 0.82, y: 0.54),
+                startRadius: 20,
+                endRadius: 320
+            )
+            .animation(.easeInOut(duration: 0.7), value: status)
+
+            // Subtle bottom specular wash behind dock
+            RadialGradient(
+                colors: [GlassPalette.accentCyan.opacity(0.07), Color.clear],
+                center: UnitPoint(x: 0.5, y: 0.96),
                 startRadius: 10,
-                endRadius: 280
+                endRadius: 260
             )
         }
         .ignoresSafeArea()

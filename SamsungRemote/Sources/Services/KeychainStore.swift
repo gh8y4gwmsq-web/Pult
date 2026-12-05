@@ -5,15 +5,14 @@ enum KeychainStore {
     private static let service = "com.samsungremote.du8000.token"
     private static let fallbackPrefix = "samsung_remote_token_fallback_"
 
-    static func saveToken(_ token: String, for deviceID: UUID) {
+    static func saveToken(_ token: String, for key: String) {
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return }
+        guard !trimmed.isEmpty, !key.isEmpty, let data = trimmed.data(using: .utf8) else { return }
 
-        let account = deviceID.uuidString
         let baseQuery: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
-            kSecAttrAccount: account
+            kSecAttrAccount: key
         ]
 
         let attributes: [CFString: Any] = [
@@ -23,7 +22,7 @@ enum KeychainStore {
 
         let updateStatus = SecItemUpdate(baseQuery as CFDictionary, attributes as CFDictionary)
         if updateStatus == errSecSuccess {
-            UserDefaults.standard.removeObject(forKey: fallbackPrefix + account)
+            UserDefaults.standard.set(trimmed, forKey: fallbackPrefix + key)
             return
         }
 
@@ -31,23 +30,27 @@ enum KeychainStore {
             var insertQuery = baseQuery
             insertQuery[kSecValueData] = data
             insertQuery[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            let addStatus = SecItemAdd(insertQuery as CFDictionary, nil)
-            if addStatus == errSecSuccess {
-                UserDefaults.standard.removeObject(forKey: fallbackPrefix + account)
-                return
-            }
+            _ = SecItemAdd(insertQuery as CFDictionary, nil)
         }
 
-        // Fallback for unsigned/sideloaded environments without a shared Keychain access group.
-        UserDefaults.standard.set(trimmed, forKey: fallbackPrefix + account)
+        // Keep a synchronized local fallback for unsigned/sideloaded IPA environments.
+        UserDefaults.standard.set(trimmed, forKey: fallbackPrefix + key)
     }
 
-    static func loadToken(for deviceID: UUID) -> String? {
-        let account = deviceID.uuidString
+    static func saveToken(_ token: String, for device: TVDevice) {
+        saveToken(token, for: device.id.uuidString)
+        if let tvUUID = device.tvUUID, !tvUUID.isEmpty {
+            saveToken(token, for: "uuid_" + tvUUID)
+        }
+        saveToken(token, for: "ip_" + device.ipAddress)
+    }
+
+    static func loadToken(for key: String) -> String? {
+        guard !key.isEmpty else { return nil }
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
-            kSecAttrAccount: account,
+            kSecAttrAccount: key,
             kSecReturnData: kCFBooleanTrue as Any,
             kSecMatchLimit: kSecMatchLimitOne
         ]
@@ -61,17 +64,36 @@ enum KeychainStore {
             return token
         }
 
-        return UserDefaults.standard.string(forKey: fallbackPrefix + account)
+        return UserDefaults.standard.string(forKey: fallbackPrefix + key)
     }
 
-    static func deleteToken(for deviceID: UUID) {
-        let account = deviceID.uuidString
+    static func loadToken(for device: TVDevice) -> String? {
+        if let token = loadToken(for: device.id.uuidString), !token.isEmpty {
+            return token
+        }
+        if let tvUUID = device.tvUUID, !tvUUID.isEmpty,
+           let token = loadToken(for: "uuid_" + tvUUID), !token.isEmpty {
+            return token
+        }
+        return loadToken(for: "ip_" + device.ipAddress)
+    }
+
+    static func deleteToken(for key: String) {
+        guard !key.isEmpty else { return }
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrService: service,
-            kSecAttrAccount: account
+            kSecAttrAccount: key
         ]
         SecItemDelete(query as CFDictionary)
-        UserDefaults.standard.removeObject(forKey: fallbackPrefix + account)
+        UserDefaults.standard.removeObject(forKey: fallbackPrefix + key)
+    }
+
+    static func deleteToken(for device: TVDevice) {
+        deleteToken(for: device.id.uuidString)
+        if let tvUUID = device.tvUUID, !tvUUID.isEmpty {
+            deleteToken(for: "uuid_" + tvUUID)
+        }
+        deleteToken(for: "ip_" + device.ipAddress)
     }
 }

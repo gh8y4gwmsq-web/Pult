@@ -49,6 +49,30 @@ private struct SamsungRESTInfoResponse: Decodable, Sendable {
     let device: DevicePayload?
 }
 
+private final class LocalRESTTLSSessionDelegate: NSObject, URLSessionDelegate, Sendable {
+    private let allowedHost: String
+
+    init(allowedHost: String) {
+        self.allowedHost = allowedHost
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        let space = challenge.protectionSpace
+        if space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           space.host == allowedHost,
+           space.port == 8002,
+           let trust = space.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+}
+
 actor TVDiscoveryService {
     private let session: URLSession
 
@@ -144,26 +168,50 @@ actor TVDiscoveryService {
         )
     }
 
-    /// Fallback REST app launcher: POST http://<TV_IP>:8001/api/v2/applications/<appId>
+    /// REST app launcher trying HTTPS (port 8002) and HTTP (port 8001):
+    /// POST https://<TV_IP>:8002/api/v2/applications/<appId>
+    /// POST http://<TV_IP>:8001/api/v2/applications/<appId>
     func launchAppViaREST(ipAddress: String, appId: String) async -> Bool {
         let cleanIP = ipAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let encodedAppId = appId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-              let url = URL(string: "http://\(cleanIP):8001/api/v2/applications/\(encodedAppId)") else {
+        guard let encodedAppId = appId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else {
             return false
         }
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 3.0
-        request.setValue("0", forHTTPHeaderField: "Content-Length")
+        // 1. Try HTTPS :8002 first (preferred on newer Tizen 7/8 firmware)
+        if let httpsURL = URL(string: "https://\(cleanIP):8002/api/v2/applications/\(encodedAppId)") {
+            let tlsDelegate = LocalRESTTLSSessionDelegate(allowedHost: cleanIP)
+            let tlsConfig = URLSessionConfiguration.ephemeral
+            tlsConfig.timeoutIntervalForRequest = 3.0
+            let tlsSession = URLSession(configuration: tlsConfig, delegate: tlsDelegate, delegateQueue: nil)
+            defer { tlsSession.invalidateAndCancel() }
 
-        do {
-            let (_, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse else { return false }
-            return (200..<300).contains(http.statusCode)
-        } catch {
-            return false
+            var request = URLRequest(url: httpsURL)
+            request.httpMethod = "POST"
+            request.timeoutInterval = 3.0
+            request.setValue("0", forHTTPHeaderField: "Content-Length")
+
+            if let (_, response) = try? await tlsSession.data(for: request),
+               let http = response as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode) {
+                return true
+            }
         }
+
+        // 2. Fallback to HTTP :8001
+        if let httpURL = URL(string: "http://\(cleanIP):8001/api/v2/applications/\(encodedAppId)") {
+            var request = URLRequest(url: httpURL)
+            request.httpMethod = "POST"
+            request.timeoutInterval = 3.0
+            request.setValue("0", forHTTPHeaderField: "Content-Length")
+
+            if let (_, response) = try? await session.data(for: request),
+               let http = response as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode) {
+                return true
+            }
+        }
+
+        return false
     }
 
     // MARK: - SSDP Multicast (BSD UDP socket)

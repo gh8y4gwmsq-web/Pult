@@ -29,15 +29,18 @@ final class RemoteViewModel {
     var discoveredDevices: [TVDevice] = []
     var isFetchingManualDevice: Bool = false
     var manualEntryError: String?
+    var installedTVApps: [InstalledTVApp] = []
 
     // MARK: - UI State
 
     var showKeyboardSheet: Bool = false
     var showDeviceSheet: Bool = false
+    var showAllAppsSheet: Bool = false
     var keyboardMode: KeyboardInputMode = .direct
     var keyboardText: String = ""
     var autoFinishDirectInput: Bool = true
     var activeBanner: StatusBanner?
+    var launchingAppID: String?
 
     // MARK: - Haptic Triggers
 
@@ -52,7 +55,7 @@ final class RemoteViewModel {
     private var webSocketClient: SamsungWebSocketClient?
     private var bannerDismissTask: Task<Void, Never>?
     private var wakeConnectTask: Task<Void, Never>?
-    private var wasConnectedBeforeBackground: Bool = false
+    private var backgroundTaskIdentifier: UIBackgroundTaskIdentifier = .invalid
 
     var activeDevice: TVDevice? {
         guard let activeDeviceId else { return savedDevices.first }
@@ -72,28 +75,43 @@ final class RemoteViewModel {
         }
     }
 
-    // MARK: - Lifecycle
+    // MARK: - Lifecycle (Preserve Live Connection Across App Switches)
 
     func handleScenePhaseChange(_ phase: ScenePhase) {
         switch phase {
         case .active:
-            if let device = activeDevice {
-                if connectionStatus == .disconnected || wasConnectedBeforeBackground {
-                    wasConnectedBeforeBackground = false
-                    connect(to: device)
-                }
-            }
-        case .background:
-            wasConnectedBeforeBackground = connectionStatus == .connected || connectionStatus.isBusy
-            wakeConnectTask?.cancel()
+            endBackgroundGraceTask()
+            guard activeDevice != nil else { return }
             Task {
-                await webSocketClient?.disconnect(userInitiated: false)
+                await webSocketClient?.ensureConnected()
             }
+
+        case .background:
+            // Request brief background grace window so short app switches, Control Center,
+            // and Lock Screen peeks do NOT drop the live WebSocket session.
+            beginBackgroundGraceTask()
+
         case .inactive:
             break
+
         @unknown default:
             break
         }
+    }
+
+    private func beginBackgroundGraceTask() {
+        guard backgroundTaskIdentifier == .invalid else { return }
+        backgroundTaskIdentifier = UIApplication.shared.beginBackgroundTask(withName: "KeepSamsungTVSocket") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.endBackgroundGraceTask()
+            }
+        }
+    }
+
+    private func endBackgroundGraceTask() {
+        guard backgroundTaskIdentifier != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTaskIdentifier)
+        backgroundTaskIdentifier = .invalid
     }
 
     // MARK: - Connection Management
@@ -101,9 +119,10 @@ final class RemoteViewModel {
     func connect(to device: TVDevice) {
         wakeConnectTask?.cancel()
         activeDeviceId = device.id
+        installedTVApps = []
         persistActiveDeviceID()
 
-        let token = KeychainStore.loadToken(for: device.id)
+        let token = KeychainStore.loadToken(for: device)
         Task {
             await webSocketClient?.connect(to: device, token: token)
         }
@@ -120,13 +139,14 @@ final class RemoteViewModel {
 
     func disconnect() {
         wakeConnectTask?.cancel()
+        installedTVApps = []
         Task {
             await webSocketClient?.disconnect(userInitiated: true)
         }
     }
 
     func resetPairingToken(for device: TVDevice) {
-        KeychainStore.deleteToken(for: device.id)
+        KeychainStore.deleteToken(for: device)
         showBanner("Токен сброшен. При подключении подтвердите запрос на экране ТВ.", tone: .info)
         if activeDevice?.id == device.id {
             connect(to: device)
@@ -187,7 +207,7 @@ final class RemoteViewModel {
                 // Wait for Tizen Wi-Fi stack & port 8002 to come online, then connect.
                 try? await Task.sleep(for: .seconds(2.2))
                 guard !Task.isCancelled else { return }
-                let token = KeychainStore.loadToken(for: target.id)
+                let token = KeychainStore.loadToken(for: target)
                 await webSocketClient?.connect(to: target, token: token)
             } catch {
                 errorHapticTrigger &+= 1
@@ -283,7 +303,28 @@ final class RemoteViewModel {
         }
     }
 
-    // MARK: - Tizen Apps
+    // MARK: - Tizen Apps (Dynamic TV Matching + Multi-Strategy Launch)
+
+    func refreshInstalledApps() {
+        guard connectionStatus == .connected else { return }
+        Task {
+            await webSocketClient?.requestInstalledApps()
+        }
+    }
+
+    func matchedInstalledApp(for preset: TizenApp) -> InstalledTVApp? {
+        guard !installedTVApps.isEmpty else { return nil }
+        let candidateIDs = [preset.appId] + preset.fallbackAppIds
+
+        if let byExactID = installedTVApps.first(where: { candidateIDs.contains($0.appId) }) {
+            return byExactID
+        }
+
+        return installedTVApps.first { installed in
+            let lowered = installed.name.lowercased()
+            return preset.matchKeywords.contains { lowered.contains($0) }
+        }
+    }
 
     func launchApp(_ app: TizenApp) {
         guard let device = activeDevice else {
@@ -291,33 +332,115 @@ final class RemoteViewModel {
             return
         }
         mediumHapticTrigger &+= 1
+        launchingAppID = app.id
+
+        let matched = matchedInstalledApp(for: app)
+        var candidatePairs: [(appId: String, type: TizenApp.LaunchType)] = []
+
+        if let matched {
+            candidatePairs.append((matched.appId, matched.launchType))
+            let opposite: TizenApp.LaunchType = matched.launchType == .deepLink ? .native : .deepLink
+            candidatePairs.append((matched.appId, opposite))
+        }
+
+        candidatePairs.append((app.appId, app.launchType))
+        let alternatePrimary: TizenApp.LaunchType = app.launchType == .deepLink ? .native : .deepLink
+        candidatePairs.append((app.appId, alternatePrimary))
+
+        for fallbackId in app.fallbackAppIds {
+            candidatePairs.append((fallbackId, app.launchType))
+            candidatePairs.append((fallbackId, alternatePrimary))
+        }
+
+        // Deduplicate while preserving order.
+        var seen = Set<String>()
+        let uniqueCandidates = candidatePairs.filter { pair in
+            seen.insert("\(pair.appId)|\(pair.type.rawValue)").inserted
+        }
 
         Task {
-            var launched = false
-            if connectionStatus == .connected {
-                launched = await webSocketClient?.launchApp(appId: app.appId, launchType: app.launchType) ?? false
-            }
-
-            if !launched {
-                launched = await discoveryService.launchAppViaREST(ipAddress: device.ipAddress, appId: app.appId)
-            }
-
-            if !launched, let fallback = app.fallbackAppId {
-                if connectionStatus == .connected {
-                    launched = await webSocketClient?.launchApp(appId: fallback, launchType: app.launchType) ?? false
-                }
-                if !launched {
-                    launched = await discoveryService.launchAppViaREST(ipAddress: device.ipAddress, appId: fallback)
+            defer {
+                if launchingAppID == app.id {
+                    launchingAppID = nil
                 }
             }
+
+            let launched = await executeLaunchCandidates(
+                candidates: uniqueCandidates,
+                deviceIP: device.ipAddress
+            )
 
             if launched {
-                showBanner("Запуск \(app.name)…", tone: .info, duration: 2.0)
+                successHapticTrigger &+= 1
+                showBanner("Запуск \(matched?.name ?? app.name)…", tone: .success, duration: 2.0)
             } else {
                 errorHapticTrigger &+= 1
-                showBanner("Не удалось запустить \(app.name). Проверьте подключение к ТВ.", tone: .error)
+                showBanner("Не удалось запустить \(app.name). Убедитесь, что приложение установлено на ТВ.", tone: .error, duration: 3.2)
             }
         }
+    }
+
+    func launchInstalledApp(_ installed: InstalledTVApp) {
+        guard let device = activeDevice else {
+            showDeviceSheet = true
+            return
+        }
+        mediumHapticTrigger &+= 1
+        launchingAppID = installed.id
+
+        let opposite: TizenApp.LaunchType = installed.launchType == .deepLink ? .native : .deepLink
+        let candidates: [(appId: String, type: TizenApp.LaunchType)] = [
+            (installed.appId, installed.launchType),
+            (installed.appId, opposite)
+        ]
+
+        Task {
+            defer {
+                if launchingAppID == installed.id {
+                    launchingAppID = nil
+                }
+            }
+
+            let launched = await executeLaunchCandidates(
+                candidates: candidates,
+                deviceIP: device.ipAddress
+            )
+
+            if launched {
+                successHapticTrigger &+= 1
+                showBanner("Запуск \(installed.name)…", tone: .success, duration: 2.0)
+            } else {
+                errorHapticTrigger &+= 1
+                showBanner("Не удалось запустить \(installed.name).", tone: .error)
+            }
+        }
+    }
+
+    private func executeLaunchCandidates(
+        candidates: [(appId: String, type: TizenApp.LaunchType)],
+        deviceIP: String
+    ) async -> Bool {
+        if connectionStatus == .connected, let client = webSocketClient {
+            for candidate in candidates {
+                let result = await client.launchApp(appId: candidate.appId, launchType: candidate.type)
+                switch result {
+                case .confirmed, .sentNoAck:
+                    return true
+                case .failed:
+                    continue
+                }
+            }
+        }
+
+        // REST fallback (HTTPS 8002 + HTTP 8001) using unique appIds.
+        var seenIDs = Set<String>()
+        for candidate in candidates where seenIDs.insert(candidate.appId).inserted {
+            if await discoveryService.launchAppViaREST(ipAddress: deviceIP, appId: candidate.appId) {
+                return true
+            }
+        }
+
+        return false
     }
 
     // MARK: - Discovery & Paired TV Management
@@ -458,7 +581,7 @@ final class RemoteViewModel {
 
     func removeDevice(_ device: TVDevice) {
         let wasActive = activeDevice?.id == device.id
-        KeychainStore.deleteToken(for: device.id)
+        KeychainStore.deleteToken(for: device)
         savedDevices.removeAll { $0.id == device.id }
         persistSavedDevices()
 
@@ -474,7 +597,7 @@ final class RemoteViewModel {
     }
 
     func hasSavedToken(for device: TVDevice) -> Bool {
-        guard let token = KeychainStore.loadToken(for: device.id) else { return false }
+        guard let token = KeychainStore.loadToken(for: device) else { return false }
         return !token.isEmpty
     }
 
@@ -499,9 +622,14 @@ final class RemoteViewModel {
                 )
             }
 
-        case .tokenReceived(let deviceID, let token):
-            KeychainStore.saveToken(token, for: deviceID)
+        case .tokenReceived(_, let token):
+            if let device = activeDevice {
+                KeychainStore.saveToken(token, for: device)
+            }
             showBanner("ТВ сопряжён, токен сохранён в Keychain", tone: .success, duration: 2.5)
+
+        case .installedAppsLoaded(let apps):
+            installedTVApps = apps
 
         case .messageError(let text):
             errorHapticTrigger &+= 1

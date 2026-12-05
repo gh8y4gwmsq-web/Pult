@@ -37,7 +37,7 @@ struct RemoteRootView: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 10)
-                .padding(.bottom, 22)
+                .padding(.bottom, 24)
                 .frame(maxWidth: 460)
                 .frame(maxWidth: .infinity)
             }
@@ -47,6 +47,9 @@ struct RemoteRootView: View {
         }
         .sheet(isPresented: $viewModel.showDeviceSheet) {
             DeviceManagerSheetView(viewModel: viewModel)
+        }
+        .sheet(isPresented: $viewModel.showAllAppsSheet) {
+            AllAppsSheetView(viewModel: viewModel)
         }
         .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.72), trigger: viewModel.softHapticTrigger)
         .sensoryFeedback(.impact(weight: .medium), trigger: viewModel.mediumHapticTrigger)
@@ -66,21 +69,22 @@ struct RemoteRootView: View {
             Button {
                 viewModel.showDeviceSheet = true
             } label: {
-                HStack(spacing: 10) {
+                HStack(spacing: 11) {
                     ZStack {
                         if viewModel.connectionStatus.isOnline || viewModel.connectionStatus.isBusy {
                             Circle()
                                 .fill(statusDotColor.opacity(0.35))
-                                .frame(width: 16, height: 16)
-                                .scaleEffect(pulseOnlineDot ? 1.25 : 0.75)
+                                .frame(width: 18, height: 18)
+                                .scaleEffect(pulseOnlineDot ? 1.25 : 0.72)
                         }
                         Circle()
                             .fill(statusDotColor)
                             .frame(width: 8, height: 8)
+                            .shadow(color: statusDotColor.opacity(0.7), radius: 4)
                     }
-                    .frame(width: 18, height: 18)
+                    .frame(width: 20, height: 20)
 
-                    VStack(alignment: .leading, spacing: 1) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(viewModel.activeDevice?.name ?? "Добавить Samsung TV")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
@@ -88,7 +92,7 @@ struct RemoteRootView: View {
 
                         Text(statusSubtitle)
                             .font(.caption2.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.6))
+                            .foregroundStyle(.white.opacity(0.62))
                             .lineLimit(1)
                     }
 
@@ -99,7 +103,7 @@ struct RemoteRootView: View {
                         .foregroundStyle(.white.opacity(0.55))
                 }
                 .padding(.horizontal, 14)
-                .frame(height: 52)
+                .frame(height: 54)
             }
             .buttonStyle(LiquidGlassButtonStyle(shape: Capsule()))
             .accessibilityLabel("Выбор телевизора")
@@ -108,6 +112,16 @@ struct RemoteRootView: View {
                 viewModel.handlePowerButtonTap()
             } label: {
                 ZStack {
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [powerIconColor.opacity(0.28), Color.clear],
+                                center: .center,
+                                startRadius: 4,
+                                endRadius: 26
+                            )
+                        )
+
                     if viewModel.connectionStatus == .wakingUp {
                         ProgressView()
                             .controlSize(.small)
@@ -116,9 +130,10 @@ struct RemoteRootView: View {
                         Image(systemName: "power")
                             .font(.system(size: 20, weight: .bold))
                             .foregroundStyle(powerIconColor)
+                            .shadow(color: powerIconColor.opacity(0.55), radius: 6)
                     }
                 }
-                .frame(width: 52, height: 52)
+                .frame(width: 54, height: 54)
             }
             .buttonStyle(
                 LiquidGlassButtonStyle(
@@ -179,8 +194,8 @@ struct RemoteRootView: View {
 
     private var powerButtonTint: Color {
         viewModel.connectionStatus.isOnline
-            ? GlassPalette.dangerRose.opacity(0.18)
-            : GlassPalette.onlineGreen.opacity(0.16)
+            ? GlassPalette.dangerRose.opacity(0.16)
+            : GlassPalette.onlineGreen.opacity(0.15)
     }
 
     // MARK: - Banners
@@ -206,7 +221,7 @@ struct RemoteRootView: View {
                 .foregroundStyle(accent)
             Text(banner.message)
                 .font(.caption.weight(.medium))
-                .foregroundStyle(.white.opacity(0.92))
+                .foregroundStyle(.white.opacity(0.94))
                 .lineLimit(2)
             Spacer(minLength: 0)
         }
@@ -288,10 +303,10 @@ struct RemoteRootView: View {
             VStack(spacing: 5) {
                 Image(systemName: symbol)
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(accent ? .white : .white.opacity(0.88))
+                    .foregroundStyle(accent ? GlassPalette.accentCyan : .white.opacity(0.9))
                 Text(title)
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.62))
+                    .foregroundStyle(.white.opacity(0.64))
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity)
@@ -300,7 +315,7 @@ struct RemoteRootView: View {
         .buttonStyle(
             LiquidGlassButtonStyle(
                 shape: RoundedRectangle(cornerRadius: 18, style: .continuous),
-                tint: accent ? Color.white.opacity(0.10) : GlassPalette.surfaceTint
+                tint: accent ? GlassPalette.accentCyan.opacity(0.11) : GlassPalette.surfaceTint
             )
         )
         .accessibilityLabel(title)
@@ -326,29 +341,45 @@ struct RemoteRootView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "speaker.slash.fill")
-                            .font(.system(size: 15, weight: .semibold))
-                        Text("Звук")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text("Без звука")
                             .font(.caption.weight(.semibold))
                     }
-                    .foregroundStyle(.white.opacity(0.9))
+                    .foregroundStyle(.white.opacity(0.92))
                     .frame(maxWidth: .infinity)
                     .frame(height: 44)
                 }
                 .buttonStyle(LiquidGlassButtonStyle(shape: Capsule()))
                 .accessibilityLabel("Выключить звук (Mute)")
 
-                // Always-in-thumb-reach Keyboard launcher
+                // Always-in-thumb-reach luminous Keyboard launcher
                 Button {
                     viewModel.mediumHapticTrigger &+= 1
                     viewModel.showKeyboardSheet = true
                 } label: {
-                    VStack(spacing: 4) {
-                        Image(systemName: "keyboard.fill")
-                            .font(.system(size: 20, weight: .semibold))
-                            .foregroundStyle(.white)
-                        Text("Клавиатура")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.9))
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                            .fill(
+                                RadialGradient(
+                                    colors: [
+                                        GlassPalette.accentCyan.opacity(0.24),
+                                        GlassPalette.accentIndigo.opacity(0.10),
+                                        Color.clear
+                                    ],
+                                    center: .topLeading,
+                                    startRadius: 4,
+                                    endRadius: 96
+                                )
+                            )
+
+                        VStack(spacing: 4) {
+                            Image(systemName: "keyboard.fill")
+                                .font(.system(size: 20, weight: .semibold))
+                                .foregroundStyle(.white)
+                            Text("Клавиатура")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.92))
+                        }
                     }
                     .frame(maxWidth: .infinity)
                     .frame(height: 62)
@@ -356,8 +387,8 @@ struct RemoteRootView: View {
                 .buttonStyle(
                     LiquidGlassButtonStyle(
                         shape: RoundedRectangle(cornerRadius: 22, style: .continuous),
-                        tint: GlassPalette.accentCyan.opacity(0.24),
-                        pressedTint: GlassPalette.accentCyan.opacity(0.42)
+                        tint: GlassPalette.accentCyan.opacity(0.20),
+                        pressedTint: GlassPalette.accentCyan.opacity(0.40)
                     )
                 )
                 .accessibilityLabel("Открыть клавиатуру для телевизора")
@@ -371,7 +402,7 @@ struct RemoteRootView: View {
                         Text("Инфо")
                             .font(.caption.weight(.semibold))
                     }
-                    .foregroundStyle(.white.opacity(0.86))
+                    .foregroundStyle(.white.opacity(0.88))
                     .frame(maxWidth: .infinity)
                     .frame(height: 44)
                 }
@@ -410,20 +441,30 @@ struct RemoteRootView: View {
                     topTrailingRadius: 28
                 ),
                 showGlassChrome: false,
+                pressedColor: GlassPalette.accentCyan.opacity(0.20),
                 accessibilityLabel: topLabel,
                 action: topAction
             ) {
                 Image(systemName: topSymbol)
                     .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.92))
+                    .foregroundStyle(.white.opacity(0.94))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            Text(title)
-                .font(.system(size: 10, weight: .bold, design: .rounded))
-                .tracking(1.1)
-                .foregroundStyle(.white.opacity(0.42))
-                .frame(height: 22)
+            HStack(spacing: 6) {
+                Rectangle()
+                    .fill(Color.white.opacity(0.10))
+                    .frame(height: 0.6)
+                Text(title)
+                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                    .tracking(1.1)
+                    .foregroundStyle(.white.opacity(0.45))
+                Rectangle()
+                    .fill(Color.white.opacity(0.10))
+                    .frame(height: 0.6)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 22)
 
             RepeatableGlassControl(
                 shape: UnevenRoundedRectangle(
@@ -433,16 +474,17 @@ struct RemoteRootView: View {
                     topTrailingRadius: 6
                 ),
                 showGlassChrome: false,
+                pressedColor: GlassPalette.accentCyan.opacity(0.20),
                 accessibilityLabel: bottomLabel,
                 action: bottomAction
             ) {
                 Image(systemName: bottomSymbol)
                     .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.92))
+                    .foregroundStyle(.white.opacity(0.94))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .frame(width: 78, height: 172)
+        .frame(width: 80, height: 172)
         .liquidGlass(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
     }
 
@@ -468,7 +510,7 @@ struct RemoteRootView: View {
         } label: {
             Image(systemName: symbol)
                 .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.9))
+                .foregroundStyle(.white.opacity(0.92))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle())
         }
@@ -482,46 +524,92 @@ struct RemoteRootView: View {
             .frame(width: 0.7, height: 22)
     }
 
-    // MARK: - Quick Launch Tizen Apps
+    // MARK: - Quick Launch Tizen Apps + All Installed Apps
 
     private var quickAppsStrip: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("ПРИЛОЖЕНИЯ")
-                .font(.system(size: 10, weight: .bold, design: .rounded))
-                .tracking(1.0)
-                .foregroundStyle(.white.opacity(0.42))
-                .padding(.leading, 6)
+            HStack {
+                Text("ПРИЛОЖЕНИЯ")
+                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                    .tracking(1.0)
+                    .foregroundStyle(.white.opacity(0.45))
+                    .padding(.leading, 6)
+
+                Spacer()
+
+                Button {
+                    viewModel.softHapticTrigger &+= 1
+                    viewModel.showAllAppsSheet = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.grid.2x2")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(viewModel.installedTVApps.isEmpty ? "Все" : "Все (\(viewModel.installedTVApps.count))")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(GlassPalette.accentCyan)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                }
+                .buttonStyle(
+                    LiquidGlassButtonStyle(
+                        shape: Capsule(),
+                        tint: GlassPalette.accentCyan.opacity(0.10)
+                    )
+                )
+            }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     ForEach(TizenApp.defaults) { app in
+                        let isLaunching = viewModel.launchingAppID == app.id
                         Button {
                             viewModel.launchApp(app)
                         } label: {
-                            HStack(spacing: 8) {
+                            HStack(spacing: 9) {
                                 ZStack {
-                                    Circle()
-                                        .fill(app.accentColor.opacity(0.24))
-                                        .frame(width: 28, height: 28)
-                                    Image(systemName: app.systemImage)
-                                        .font(.system(size: 12, weight: .bold))
-                                        .foregroundStyle(app.accentColor)
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(
+                                            LinearGradient(
+                                                colors: [
+                                                    app.accentColor.opacity(0.42),
+                                                    app.accentColor.opacity(0.18)
+                                                ],
+                                                startPoint: .topLeading,
+                                                endPoint: .bottomTrailing
+                                            )
+                                        )
+                                        .frame(width: 30, height: 30)
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .strokeBorder(app.accentColor.opacity(0.45), lineWidth: 0.7)
+                                        }
+
+                                    if isLaunching {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .tint(.white)
+                                    } else {
+                                        Image(systemName: app.systemImage)
+                                            .font(.system(size: 13, weight: .bold))
+                                            .foregroundStyle(.white)
+                                    }
                                 }
 
                                 Text(app.name)
                                     .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.white.opacity(0.92))
+                                    .foregroundStyle(.white.opacity(0.94))
                                     .lineLimit(1)
                             }
                             .padding(.leading, 8)
-                            .padding(.trailing, 13)
-                            .frame(height: 44)
+                            .padding(.trailing, 14)
+                            .frame(height: 46)
                         }
                         .buttonStyle(
                             LiquidGlassButtonStyle(
-                                shape: Capsule(),
-                                tint: app.accentColor.opacity(0.09),
-                                pressedTint: app.accentColor.opacity(0.24)
+                                shape: RoundedRectangle(cornerRadius: 16, style: .continuous),
+                                tint: app.accentColor.opacity(0.11),
+                                pressedTint: app.accentColor.opacity(0.28)
                             )
                         )
                         .accessibilityLabel("Запустить \(app.name)")
