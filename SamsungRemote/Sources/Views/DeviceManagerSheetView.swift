@@ -147,7 +147,8 @@ struct DeviceManagerSheetView: View {
                     HStack(spacing: 8) {
                         Text("MAC: \(device.macAddress ?? "не указан")")
                         if device.brand == .samsung || device.brand == .lg || device.brand == .sony ||
-                            (device.brand == .yasin && (hasToken || device.osVersion?.localizedCaseInsensitiveContains("webOS") == true)) {
+                            device.brand == .yasin ||
+                            (device.brand == .dial && (device.port == 6466 || device.osVersion?.localizedCaseInsensitiveContains("Remote") == true)) {
                             Text("•")
                             Text(hasToken ? "Ключ сохранён" : "Нужно сопряжение")
                                 .foregroundStyle(hasToken ? GlassPalette.onlineGreen.opacity(0.85) : GlassPalette.warningAmber.opacity(0.9))
@@ -165,6 +166,13 @@ struct DeviceManagerSheetView: View {
                         dismiss()
                     } label: {
                         Label("Подключиться", systemImage: "bolt.horizontal.fill")
+                    }
+
+                    Button {
+                        viewModel.requestPairing(for: device)
+                        dismiss()
+                    } label: {
+                        Label("Запросить код на ТВ (Сопряжение)", systemImage: "lock.shield")
                     }
 
                     Button {

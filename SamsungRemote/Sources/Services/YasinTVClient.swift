@@ -7,6 +7,7 @@ actor YasinTVClient {
     private enum Mode {
         case none
         case webOS
+        case androidTVRemoteV2
         case androidCastDIAL
     }
 
@@ -18,6 +19,7 @@ actor YasinTVClient {
     private var mode: Mode = .none
 
     private var webOSClient: LGWebOSClient?
+    private var androidRemoteClient: AndroidTVRemoteClient?
     private var castTransport: CastV2Transport?
     private var monitorTask: Task<Void, Never>?
 
@@ -37,14 +39,14 @@ actor YasinTVClient {
         self.session = URLSession(configuration: config)
     }
 
-    func connect(to device: TVDevice, storedToken: String?) {
+    func connect(to device: TVDevice, storedToken: String?, forcePairing: Bool = false) {
         tearDown()
         activeDevice = device
         storedClientKey = storedToken
         emit(.statusChanged(.connecting))
 
         monitorTask = Task { [weak self] in
-            await self?.detectModeAndConnect(device: device, token: storedToken)
+            await self?.detectModeAndConnect(device: device, token: storedToken, forcePairing: forcePairing)
         }
     }
 
@@ -61,6 +63,8 @@ actor YasinTVClient {
         switch mode {
         case .webOS:
             await webOSClient?.ensureConnected()
+        case .androidTVRemoteV2:
+            await androidRemoteClient?.ensureConnected()
         case .androidCastDIAL:
             let reachable = await probeHTTPOrCast(device)
             if reachable {
@@ -79,11 +83,30 @@ actor YasinTVClient {
         }
     }
 
+    func submitPairingCode(_ code: String) async -> AndroidTVPairingSubmitResult {
+        guard let androidRemoteClient else {
+            return .failed("Android TV Remote v2 не активен")
+        }
+        return await androidRemoteClient.submitPairingCode(code)
+    }
+
+    func cancelPairing() async {
+        await androidRemoteClient?.cancelPairing()
+    }
+
     func sendKey(_ key: RemoteKey) async -> Bool {
         guard let device = activeDevice else { return false }
 
         if mode == .webOS, let webOSClient {
             return await webOSClient.sendKey(key)
+        }
+
+        if mode == .androidTVRemoteV2, let androidRemoteClient {
+            if await androidRemoteClient.sendKey(key) {
+                return true
+            }
+            // Fall through to Cast v2 only if key is not handled or remote socket isn't ready yet.
+            return false
         }
 
         switch key {
@@ -140,12 +163,18 @@ actor YasinTVClient {
         if mode == .webOS, let webOSClient {
             return await webOSClient.sendInputString(text, finishInput: finishInput)
         }
+        if mode == .androidTVRemoteV2, let androidRemoteClient {
+            return await androidRemoteClient.sendInputString(text, finishInput: finishInput)
+        }
         return false
     }
 
     func sendInputEnd() async -> Bool {
         if mode == .webOS, let webOSClient {
             return await webOSClient.sendInputEnd()
+        }
+        if mode == .androidTVRemoteV2, let androidRemoteClient {
+            return await androidRemoteClient.sendInputEnd()
         }
         return false
     }
@@ -173,14 +202,34 @@ actor YasinTVClient {
             }
         }
 
+        // 1. DIAL (fast HTTP confirmation when app exposes DIAL endpoint)
         if let matched, await postDIALAppLaunch(names: [matched.appId, matched.name], device: device) {
             return .confirmed
         }
-
         if await postDIALAppLaunch(names: app.dialAppNames, device: device) {
             return .confirmed
         }
 
+        // 2. Android TV Remote v2 AppLink Intent (launches installed Android TV packages directly)
+        if mode == .androidTVRemoteV2, let androidRemoteClient {
+            var links: [String] = []
+            if let matched, !matched.appId.isEmpty {
+                if matched.appId.contains("://") {
+                    links.append(matched.appId)
+                } else {
+                    links.append("market://launch?id=\(matched.appId)")
+                }
+            }
+            links.append(contentsOf: app.preferredAndroidAppLinks)
+
+            for link in links {
+                if await androidRemoteClient.launchAppLink(link) {
+                    return .sentNoAck
+                }
+            }
+        }
+
+        // 3. Google Cast v2 Receiver Launch
         if let castAppId = app.castAppId,
            await sendCastReceiverCommand(["type": "LAUNCH", "appId": castAppId]) {
             return .confirmed
@@ -201,23 +250,31 @@ actor YasinTVClient {
             return .confirmed
         }
 
+        if mode == .androidTVRemoteV2, let androidRemoteClient {
+            let link = installed.appId.contains("://") ? installed.appId : "market://launch?id=\(installed.appId)"
+            if await androidRemoteClient.launchAppLink(link) {
+                return .sentNoAck
+            }
+        }
+
         return .failed("Не удалось запустить \(installed.name) на Yasin TV")
     }
 
     // MARK: - Protocol Detection & Lifecycle
 
-    private func detectModeAndConnect(device: TVDevice, token: String?) async {
+    private func detectModeAndConnect(device: TVDevice, token: String?, forcePairing: Bool) async {
         let portCheck = await Task.detached(priority: .userInitiated) {
-            Self.probePortsPOSIX(ip: device.ipAddress, ports: [3001, 3000, 8009, 8008, 6466], timeoutMs: 360)
+            Self.probePortsPOSIX(ip: device.ipAddress, ports: [3001, 3000, 6466, 6467, 8009, 8008], timeoutMs: 420)
         }.value
 
         if Task.isCancelled { return }
 
+        // 1. webOS Hub mode (:3001 / :3000)
         if device.port == 3001 || device.port == 3000 || portCheck.contains(3001) || portCheck.contains(3000) {
             mode = .webOS
             let forwarder = LGWebOSClient { [weak self] event in
                 Task { [weak self] in
-                    await self?.forwardWebOSEvent(event)
+                    await self?.forwardModeEvent(.webOS, event: event)
                 }
             }
             self.webOSClient = forwarder
@@ -229,12 +286,29 @@ actor YasinTVClient {
             return
         }
 
+        // 2. Android TV Remote Protocol v2 (:6466 / :6467) — full pairing PIN on TV screen + D-Pad/Vol/Keyboard/Apps
+        if portCheck.contains(6466) || portCheck.contains(6467) || device.port == 6466 || device.port == 6467 {
+            mode = .androidTVRemoteV2
+            let remoteV2 = AndroidTVRemoteClient { [weak self] event in
+                Task { [weak self] in
+                    await self?.forwardModeEvent(.androidTVRemoteV2, event: event)
+                }
+            }
+            self.androidRemoteClient = remoteV2
+            if portCheck.contains(8009) {
+                startCastV2IfOpen(ip: device.ipAddress)
+            }
+            await remoteV2.connect(to: device, forcePairing: forcePairing)
+            return
+        }
+
+        // 3. Google Cast / DIAL fallback (:8009 / :8008)
         mode = .androidCastDIAL
         await runAndroidCastDIALHealthLoop(device: device, castInitiallyOpen: portCheck.contains(8009))
     }
 
-    private func forwardWebOSEvent(_ event: WebSocketClientEvent) {
-        guard mode == .webOS else { return }
+    private func forwardModeEvent(_ expectedMode: Mode, event: WebSocketClientEvent) {
+        guard mode == expectedMode else { return }
         emit(event)
     }
 
@@ -414,11 +488,16 @@ actor YasinTVClient {
                 return true
             }
         }
-
-        let openPorts = await Task.detached(priority: .utility) {
-            Self.probePortsPOSIX(ip: device.ipAddress, ports: [8009, 8008, 6466, 3001, 3000], timeoutMs: 320)
-        }.value
-        return !openPorts.isEmpty
+        if let ytURL = URL(string: "http://\(device.ipAddress):8008/apps/YouTube") {
+            var req = URLRequest(url: ytURL)
+            req.timeoutInterval = 2.0
+            if let (_, resp) = try? await session.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200..<500).contains(http.statusCode) {
+                return true
+            }
+        }
+        return false
     }
 
     private func dialBaseURLs(for device: TVDevice) -> [String] {
@@ -507,6 +586,12 @@ actor YasinTVClient {
             }
         }
         webOSClient = nil
+        if let androidRemoteClient {
+            Task {
+                await androidRemoteClient.disconnect(userInitiated: true)
+            }
+        }
+        androidRemoteClient = nil
         castTransport?.stop()
         castTransport = nil
         activeTransportId = nil
@@ -809,12 +894,10 @@ private final class CastV2Transport: @unchecked Sendable {
         payloadText: String
     ) -> Data {
         var out = Data()
-        // field 1: protocol_version = 0 (CASTV2_1_0)
         out.append(contentsOf: [0x08, 0x00])
         appendLengthDelimited(field: 2, string: sourceId, to: &out)
         appendLengthDelimited(field: 3, string: destinationId, to: &out)
         appendLengthDelimited(field: 4, string: namespace, to: &out)
-        // field 5: payload_type = 0 (STRING)
         out.append(contentsOf: [0x28, 0x00])
         appendLengthDelimited(field: 6, string: payloadText, to: &out)
         return out

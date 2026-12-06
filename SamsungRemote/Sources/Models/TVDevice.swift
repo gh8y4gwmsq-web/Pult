@@ -19,7 +19,7 @@ enum TVBrand: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
         case .roku: return "Roku TV"
         case .sony: return "Sony Bravia"
         case .philips: return "Philips"
-        case .dial: return "Универсальный"
+        case .dial: return "Android TV / DIAL"
         }
     }
 
@@ -31,7 +31,7 @@ enum TVBrand: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
         case .roku: return "Roku"
         case .sony: return "Sony"
         case .philips: return "Philips"
-        case .dial: return "DIAL"
+        case .dial: return "Android/DIAL"
         }
     }
 
@@ -47,19 +47,14 @@ enum TVBrand: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
     }
 
     var supportsFullRemoteKeys: Bool {
-        switch self {
-        case .dial:
-            return false
-        default:
-            return true
-        }
+        true
     }
 
     var supportsDirectKeyboard: Bool {
         switch self {
-        case .samsung, .lg, .yasin, .roku:
+        case .samsung, .lg, .yasin, .roku, .dial:
             return true
-        case .sony, .philips, .dial:
+        case .sony, .philips:
             return false
         }
     }
@@ -111,8 +106,8 @@ struct TVDevice: Identifiable, Codable, Hashable, Sendable {
         self.id = id
         self.brand = brand
         self.tvUUID = tvUUID
-        self.name = name
-        self.modelName = modelName
+        self.name = Self.decodeHTMLEntities(name)
+        self.modelName = Self.decodeHTMLEntities(modelName)
         self.ipAddress = ipAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         self.port = port
         self.macAddress = Self.normalizeMAC(macAddress)
@@ -127,8 +122,10 @@ struct TVDevice: Identifiable, Codable, Hashable, Sendable {
         self.id = try container.decode(UUID.self, forKey: .id)
         self.brand = try container.decodeIfPresent(TVBrand.self, forKey: .brand) ?? .samsung
         self.tvUUID = try container.decodeIfPresent(String.self, forKey: .tvUUID)
-        self.name = try container.decode(String.self, forKey: .name)
-        self.modelName = try container.decodeIfPresent(String.self, forKey: .modelName) ?? "Smart TV"
+        let rawName = try container.decode(String.self, forKey: .name)
+        self.name = Self.decodeHTMLEntities(rawName)
+        let rawModel = try container.decodeIfPresent(String.self, forKey: .modelName) ?? "Smart TV"
+        self.modelName = Self.decodeHTMLEntities(rawModel)
         self.ipAddress = try container.decode(String.self, forKey: .ipAddress)
         self.port = try container.decodeIfPresent(Int.self, forKey: .port)
         self.macAddress = Self.normalizeMAC(try container.decodeIfPresent(String.self, forKey: .macAddress))
@@ -149,6 +146,18 @@ struct TVDevice: Identifiable, Codable, Hashable, Sendable {
     var hasValidMAC: Bool {
         guard let mac = macAddress else { return false }
         return Self.parseMACBytes(mac) != nil
+    }
+
+    static func decodeHTMLEntities(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#34;", with: "\"")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func normalizeMAC(_ raw: String?) -> String? {

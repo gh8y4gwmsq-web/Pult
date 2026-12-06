@@ -51,6 +51,9 @@ struct RemoteRootView: View {
         .sheet(isPresented: $viewModel.showAllAppsSheet) {
             AllAppsSheetView(viewModel: viewModel)
         }
+        .sheet(isPresented: $viewModel.showAndroidTVPinPrompt) {
+            AndroidTVPairingSheetView(viewModel: viewModel)
+        }
         .alert("PIN-код Sony Bravia", isPresented: $viewModel.showSonyPinPrompt) {
             TextField("4-значный PIN с экрана ТВ", text: $viewModel.sonyPinInput)
                 .keyboardType(.numberPad)
@@ -251,9 +254,13 @@ struct RemoteRootView: View {
             ProgressView()
                 .controlSize(.mini)
                 .tint(GlassPalette.warningAmber)
-            Text("Нажмите «Разрешить» на экране телевизора для сохранения ключа.")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.white.opacity(0.92))
+            Text(
+                viewModel.activeDevice?.brand == .yasin || viewModel.activeDevice?.brand == .dial
+                    ? "Введите 6-значный код с экрана телевизора для сопряжения."
+                    : "Нажмите «Разрешить» на экране телевизора для сохранения ключа."
+            )
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.white.opacity(0.92))
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 13)
@@ -638,3 +645,122 @@ struct RemoteRootView: View {
         }
     }
 }
+
+private struct AndroidTVPairingSheetView: View {
+    @Bindable var viewModel: RemoteViewModel
+    @FocusState private var isFocused: Bool
+
+    private var sanitizedCode: String {
+        String(
+            viewModel.androidTVPinInput
+                .uppercased()
+                .filter { $0.isHexDigit }
+                .prefix(6)
+        )
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                AmbientBackdropView(status: viewModel.connectionStatus)
+
+                VStack(spacing: 18) {
+                    ZStack {
+                        Circle()
+                            .fill(GlassPalette.accentCyan.opacity(0.18))
+                            .frame(width: 62, height: 62)
+                        Image(systemName: "lock.shield.fill")
+                            .font(.system(size: 26, weight: .semibold))
+                            .foregroundStyle(GlassPalette.accentCyan)
+                    }
+                    .padding(.top, 8)
+
+                    VStack(spacing: 6) {
+                        Text("Код с экрана телевизора")
+                            .font(.title3.weight(.bold))
+                            .foregroundStyle(.white)
+                        Text("На экране «\(viewModel.activeDevice?.name ?? "ТВ")» появился 6-значный код из цифр и букв (A–F). Введите его для сопряжения:")
+                            .font(.footnote)
+                            .foregroundStyle(.white.opacity(0.68))
+                            .multilineTextAlignment(.center)
+                    }
+
+                    TextField("Например: A1B2C3", text: $viewModel.androidTVPinInput)
+                        .focused($isFocused)
+                        .keyboardType(.asciiCapable)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled(true)
+                        .multilineTextAlignment(.center)
+                        .font(.system(size: 26, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .padding(.vertical, 14)
+                        .padding(.horizontal, 16)
+                        .liquidGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous), tint: Color.white.opacity(0.08))
+                        .onChange(of: viewModel.androidTVPinInput) { _, newValue in
+                            let filtered = String(newValue.uppercased().filter { $0.isHexDigit }.prefix(6))
+                            if filtered != newValue {
+                                viewModel.androidTVPinInput = filtered
+                            }
+                            if viewModel.androidTVPairingError != nil {
+                                viewModel.androidTVPairingError = nil
+                            }
+                        }
+
+                    if let error = viewModel.androidTVPairingError {
+                        Text(error)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(GlassPalette.dangerRose)
+                            .multilineTextAlignment(.center)
+                    }
+
+                    Button {
+                        viewModel.submitAndroidTVPairingCode(sanitizedCode)
+                    } label: {
+                        HStack(spacing: 8) {
+                            if viewModel.isSubmittingAndroidTVCode {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(.white)
+                            } else {
+                                Image(systemName: "checkmark.circle.fill")
+                            }
+                            Text("Подтвердить код")
+                                .font(.headline)
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 50)
+                    }
+                    .buttonStyle(
+                        LiquidGlassButtonStyle(
+                            shape: RoundedRectangle(cornerRadius: 16, style: .continuous),
+                            tint: GlassPalette.accentCyan.opacity(0.32)
+                        )
+                    )
+                    .disabled(sanitizedCode.count != 6 || viewModel.isSubmittingAndroidTVCode)
+
+                    Spacer()
+                }
+                .padding(.horizontal, 22)
+                .padding(.top, 10)
+            }
+            .navigationTitle("Сопряжение с ТВ")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Отмена") {
+                        viewModel.cancelAndroidTVPairing()
+                    }
+                }
+            }
+            .onAppear {
+                isFocused = true
+            }
+        }
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
+        .presentationCornerRadius(32)
+        .interactiveDismissDisabled(viewModel.isSubmittingAndroidTVCode)
+    }
+}
+

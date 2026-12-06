@@ -58,7 +58,7 @@ private struct SamsungRESTInfoResponse: Decodable, Sendable {
 
 actor TVDiscoveryService {
     private let session: URLSession
-    private static let tvProbePorts: [UInt16] = [8001, 3001, 3000, 8060, 8008, 8009, 6466, 1925, 1926, 80]
+    private static let tvProbePorts: [UInt16] = [8001, 3001, 3000, 8060, 8008, 8009, 6466, 6467, 1925, 1926, 80]
 
     init() {
         let config = URLSessionConfiguration.ephemeral
@@ -328,8 +328,8 @@ actor TVDiscoveryService {
             }
         }
 
-        // 6. Google Cast / Android TV / Yasin / Universal DIAL (:8008, :8009, :6466 or SSDP Application-URL)
-        if openPorts.contains(8008) || openPorts.contains(8009) || openPorts.contains(6466) ||
+        // 6. Google Cast / Android TV / Yasin / Universal DIAL (:8008, :8009, :6466, :6467 or SSDP Application-URL)
+        if openPorts.contains(8008) || openPorts.contains(8009) || openPorts.contains(6466) || openPorts.contains(6467) ||
             locationXML?.applicationURL != nil || candidate.locationURL != nil {
             if let dial = await probeGoogleCastOrDIAL(
                 ipAddress: ip,
@@ -362,7 +362,9 @@ actor TVDiscoveryService {
         }
 
         let rawName = decoded.device?.name ?? decoded.name ?? "Samsung Smart TV"
-        let cleanedName = rawName.replacingOccurrences(of: "[TV] ", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedName = TVDevice.decodeHTMLEntities(
+            rawName.replacingOccurrences(of: "[TV] ", with: "")
+        )
         let model = decoded.device?.modelName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let mac = TVDevice.normalizeMAC(decoded.device?.wifiMac ?? decoded.device?.mac)
         let uuid = decoded.device?.id ?? decoded.id
@@ -611,15 +613,16 @@ actor TVDiscoveryService {
                 )
                 let name = rawName ?? ssdpXML?.friendlyName ?? (isYasin ? "Yasin Android TV" : "Google TV / Android TV")
                 let mac = TVDevice.normalizeMAC(json["mac_address"] as? String)
+                let remoteV2Open = knownOpenPorts.contains(6466) || knownOpenPorts.contains(6467)
                 return TVDevice(
                     brand: isYasin ? .yasin : .dial,
                     tvUUID: ssdpXML?.udn,
                     name: name,
                     modelName: isYasin ? (rawModel ?? "Yasin Smart TV") : (rawModel ?? "Google TV / DIAL"),
                     ipAddress: ipAddress,
-                    port: 8008,
+                    port: remoteV2Open ? 6466 : 8008,
                     macAddress: mac,
-                    osVersion: isYasin ? "Yasin Android TV" : "Android TV / Cast",
+                    osVersion: isYasin ? "Yasin Android TV" : (remoteV2Open ? "Android TV Remote v2" : "Android TV / Cast"),
                     dialApplicationURL: ssdpXML?.applicationURL ?? "http://\(ipAddress):8008/apps/"
                 )
             }
@@ -664,14 +667,14 @@ actor TVDiscoveryService {
             }
         }
 
-        if knownOpenPorts.contains(6466) {
+        if knownOpenPorts.contains(6466) || knownOpenPorts.contains(6467) {
             return TVDevice(
                 brand: forceYasinBrand ? .yasin : .dial,
                 name: forceYasinBrand ? "Yasin Android TV" : "Android TV",
                 modelName: forceYasinBrand ? "Yasin Smart TV" : "Android TV",
                 ipAddress: ipAddress,
                 port: 6466,
-                osVersion: "Android TV",
+                osVersion: "Android TV Remote v2",
                 dialApplicationURL: "http://\(ipAddress):8008/apps/"
             )
         }

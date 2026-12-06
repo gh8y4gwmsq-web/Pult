@@ -38,6 +38,10 @@ final class RemoteViewModel {
     var showAllAppsSheet: Bool = false
     var showSonyPinPrompt: Bool = false
     var sonyPinInput: String = ""
+    var showAndroidTVPinPrompt: Bool = false
+    var androidTVPinInput: String = ""
+    var androidTVPairingError: String?
+    var isSubmittingAndroidTVCode: Bool = false
     var keyboardMode: KeyboardInputMode = .direct
     var keyboardText: String = ""
     var autoFinishDirectInput: Bool = true
@@ -157,7 +161,7 @@ final class RemoteViewModel {
 
     // MARK: - Connection Management
 
-    func connect(to device: TVDevice) {
+    func connect(to device: TVDevice, forcePairing: Bool = false) {
         wakeConnectTask?.cancel()
         activeDeviceId = device.id
         installedTVApps = []
@@ -174,7 +178,7 @@ final class RemoteViewModel {
             case .lg:
                 await lgClient?.connect(to: device, clientKey: token)
             case .yasin:
-                await yasinClient?.connect(to: device, storedToken: token)
+                await yasinClient?.connect(to: device, storedToken: token, forcePairing: forcePairing)
             case .roku:
                 await rokuClient?.connect(to: device)
             case .sony:
@@ -182,7 +186,7 @@ final class RemoteViewModel {
             case .philips:
                 await philipsClient?.connect(to: device)
             case .dial:
-                await dialClient?.connect(to: device)
+                await dialClient?.connect(to: device, forcePairing: forcePairing)
             }
         }
     }
@@ -216,10 +220,19 @@ final class RemoteViewModel {
 
     func resetPairingToken(for device: TVDevice) {
         KeychainStore.deleteToken(for: device)
-        showBanner("Токен сброшен. При подключении подтвердите запрос на экране ТВ.", tone: .info)
+        KeychainStore.deleteToken(for: "androidtv_paired_\(device.ipAddress)")
+        showBanner("Сопряжение сброшено. На экране ТВ появится запрос разрешения.", tone: .info)
         if activeDevice?.id == device.id {
-            connect(to: device)
+            connect(to: device, forcePairing: true)
         }
+    }
+
+    func requestPairing(for device: TVDevice) {
+        KeychainStore.deleteToken(for: "androidtv_paired_\(device.ipAddress)")
+        if device.brand == .samsung || device.brand == .lg || device.brand == .sony {
+            KeychainStore.deleteToken(for: device)
+        }
+        connect(to: device, forcePairing: true)
     }
 
     func submitSonyPairingPIN(_ pin: String) {
@@ -232,6 +245,57 @@ final class RemoteViewModel {
                 showBanner("Sony Bravia сопряжён", tone: .success)
             } else {
                 errorHapticTrigger &+= 1
+            }
+        }
+    }
+
+    func submitAndroidTVPairingCode(_ code: String) {
+        guard let device = activeDevice, !isSubmittingAndroidTVCode else { return }
+        androidTVPairingError = nil
+        isSubmittingAndroidTVCode = true
+
+        Task {
+            defer { isSubmittingAndroidTVCode = false }
+            let result: AndroidTVPairingSubmitResult
+            switch device.brand {
+            case .yasin:
+                result = await yasinClient?.submitPairingCode(code) ?? .failed("Клиент Yasin не готов")
+            case .dial:
+                result = await dialClient?.submitPairingCode(code) ?? .failed("Клиент Android TV не готов")
+            default:
+                result = .failed("Неподдерживаемый тип ТВ")
+            }
+
+            switch result {
+            case .success:
+                androidTVPinInput = ""
+                androidTVPairingError = nil
+                showAndroidTVPinPrompt = false
+                successHapticTrigger &+= 1
+                showBanner("Телевизор подключён и сопряжён!", tone: .success, duration: 3.0)
+            case .invalidCode(let msg):
+                errorHapticTrigger &+= 1
+                androidTVPairingError = msg
+            case .failed(let msg):
+                errorHapticTrigger &+= 1
+                androidTVPairingError = msg
+            }
+        }
+    }
+
+    func cancelAndroidTVPairing() {
+        showAndroidTVPinPrompt = false
+        androidTVPinInput = ""
+        androidTVPairingError = nil
+        guard let device = activeDevice else { return }
+        Task {
+            switch device.brand {
+            case .yasin:
+                await yasinClient?.cancelPairing()
+            case .dial:
+                await dialClient?.cancelPairing()
+            default:
+                break
             }
         }
     }
@@ -335,7 +399,7 @@ final class RemoteViewModel {
         case .philips:
             return await philipsClient?.sendKey(key) ?? false
         case .dial:
-            return false
+            return await dialClient?.sendKey(key) ?? false
         }
     }
 
@@ -361,7 +425,9 @@ final class RemoteViewModel {
                 ok = await yasinClient?.sendInputString(text, finishInput: shouldFinish) ?? false
             case .roku:
                 ok = await rokuClient?.sendInputString(text, finishInput: shouldFinish) ?? false
-            case .sony, .philips, .dial:
+            case .dial:
+                ok = await dialClient?.sendInputString(text, finishInput: shouldFinish) ?? false
+            case .sony, .philips:
                 ok = false
             }
 
@@ -387,9 +453,9 @@ final class RemoteViewModel {
                 _ = await lgClient?.sendInputString(text, finishInput: false)
             case .yasin:
                 _ = await yasinClient?.sendInputString(text, finishInput: false)
-            case .roku:
-                break
-            case .sony, .philips, .dial:
+            case .dial:
+                _ = await dialClient?.sendInputString(text, finishInput: false)
+            case .roku, .sony, .philips:
                 break
             }
         }
@@ -409,6 +475,8 @@ final class RemoteViewModel {
                 ok = await yasinClient?.sendInputEnd() ?? false
             case .roku:
                 ok = await rokuClient?.sendInputEnd() ?? false
+            case .dial:
+                ok = await dialClient?.sendInputEnd() ?? false
             default:
                 ok = await dispatchKey(.enter, for: device)
             }
@@ -445,6 +513,8 @@ final class RemoteViewModel {
                 _ = await lgClient?.sendInputString("", finishInput: false)
             case .yasin:
                 _ = await yasinClient?.sendInputString("", finishInput: false)
+            case .dial:
+                _ = await dialClient?.sendInputString("", finishInput: false)
             default:
                 break
             }
@@ -522,7 +592,11 @@ final class RemoteViewModel {
             case .philips:
                 launched = await launchPhilipsPreset(app, matched: matched, device: device)
             case .dial:
-                let res = await dialClient?.launchApp(dialAppNames: app.dialAppNames, for: device) ?? .failed(nil)
+                let res = await dialClient?.launchApp(
+                    dialAppNames: app.dialAppNames,
+                    androidLinks: app.preferredAndroidAppLinks,
+                    for: device
+                ) ?? .failed(nil)
                 launched = isSuccessResult(res)
             }
 
@@ -597,7 +671,12 @@ final class RemoteViewModel {
                 }
 
             case .dial:
-                let r = await dialClient?.launchApp(dialAppNames: [installed.appId, installed.name], for: device) ?? .failed(nil)
+                let link = installed.appId.contains("://") ? installed.appId : "market://launch?id=\(installed.appId)"
+                let r = await dialClient?.launchApp(
+                    dialAppNames: [installed.appId, installed.name],
+                    androidLinks: [link],
+                    for: device
+                ) ?? .failed(nil)
                 launched = isSuccessResult(r)
             }
 
@@ -769,6 +848,7 @@ final class RemoteViewModel {
                 if let existingIndex = matchingSavedDeviceIndex(for: found) {
                     var existing = savedDevices[existingIndex]
                     let oldIP = existing.ipAddress
+                    existing.brand = found.brand
                     existing.ipAddress = found.ipAddress
                     existing.port = found.port ?? existing.port
                     existing.name = found.name
@@ -791,6 +871,10 @@ final class RemoteViewModel {
                     listChanged = true
                 }
             }
+        }
+
+        if deduplicateSavedDevices() {
+            listChanged = true
         }
 
         if listChanged {
@@ -829,9 +913,14 @@ final class RemoteViewModel {
            let idx = savedDevices.firstIndex(where: { $0.macAddress == foundMAC && $0.brand == found.brand }) {
             return idx
         }
-        return savedDevices.firstIndex(where: {
-            $0.ipAddress == found.ipAddress && $0.brand == found.brand
-        })
+        if let exactIdx = savedDevices.firstIndex(where: { $0.ipAddress == found.ipAddress && $0.brand == found.brand }) {
+            return exactIdx
+        }
+        if found.brand != .dial,
+           let upgradeDialIdx = savedDevices.firstIndex(where: { $0.ipAddress == found.ipAddress && $0.brand == .dial }) {
+            return upgradeDialIdx
+        }
+        return nil
     }
 
     func addOrUpdateDeviceByIP(
@@ -1002,6 +1091,10 @@ final class RemoteViewModel {
     }
 
     func hasSavedToken(for device: TVDevice) -> Bool {
+        if let pairedMarker = KeychainStore.loadToken(for: "androidtv_paired_\(device.ipAddress)"),
+           !pairedMarker.isEmpty {
+            return true
+        }
         guard let token = KeychainStore.loadToken(for: device) else { return false }
         return !token.isEmpty
     }
@@ -1036,8 +1129,15 @@ final class RemoteViewModel {
         case .installedAppsLoaded(let apps):
             installedTVApps = apps
 
-        case .pinPairingRequired:
-            showSonyPinPrompt = true
+        case .pinPairingRequired(let deviceID):
+            let targetBrand = savedDevices.first(where: { $0.id == deviceID })?.brand ?? activeDevice?.brand
+            if targetBrand == .sony {
+                showSonyPinPrompt = true
+            } else {
+                androidTVPinInput = ""
+                androidTVPairingError = nil
+                showAndroidTVPinPrompt = true
+            }
 
         case .messageError(let text):
             errorHapticTrigger &+= 1
@@ -1121,10 +1221,37 @@ final class RemoteViewModel {
             activeDeviceId = savedDevices.first?.id
         }
 
+        if deduplicateSavedDevices() {
+            persistSavedDevices()
+        }
+
         if let rawMode = UserDefaults.standard.string(forKey: StorageKey.inputMode),
            let parsedMode = NavigationInputMode(rawValue: rawMode) {
             inputMode = parsedMode
         }
+    }
+
+    @discardableResult
+    private func deduplicateSavedDevices() -> Bool {
+        var didChange = false
+        let brandedIPs = Set(savedDevices.filter { $0.brand != .dial }.map(\.ipAddress))
+        let beforeCount = savedDevices.count
+
+        // Remove redundant .dial duplicates on the exact same IP when a branded entry (like Yasin) exists.
+        savedDevices.removeAll { device in
+            device.brand == .dial && brandedIPs.contains(device.ipAddress)
+        }
+        if savedDevices.count != beforeCount {
+            didChange = true
+        }
+
+        if let activeId = activeDeviceId,
+           !savedDevices.contains(where: { $0.id == activeId }) {
+            activeDeviceId = savedDevices.first?.id
+            persistActiveDeviceID()
+            didChange = true
+        }
+        return didChange
     }
 
     private func persistSavedDevices() {

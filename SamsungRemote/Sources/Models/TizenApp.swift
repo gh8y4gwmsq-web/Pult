@@ -40,6 +40,8 @@ struct TizenApp: Identifiable, Hashable, Sendable {
     let lgAppIds: [String]
     let rokuAppIds: [String]
     let dialAppNames: [String]
+    let androidPackageIds: [String]
+    let androidDeepLinks: [String]
     let castAppId: String?
     let matchKeywords: [String]
     let name: String
@@ -55,6 +57,14 @@ struct TizenApp: Identifiable, Hashable, Sendable {
         return Color(red: r, green: g, blue: b)
     }
 
+    var preferredAndroidAppLinks: [String] {
+        var links = androidDeepLinks
+        for pkg in androidPackageIds {
+            links.append("market://launch?id=\(pkg)")
+        }
+        return links
+    }
+
     func candidateAppIDs(for brand: TVBrand) -> [String] {
         switch brand {
         case .samsung:
@@ -62,11 +72,11 @@ struct TizenApp: Identifiable, Hashable, Sendable {
         case .lg:
             return lgAppIds
         case .yasin:
-            return dialAppNames + lgAppIds
+            return androidPackageIds + dialAppNames + lgAppIds
         case .roku:
             return rokuAppIds
         case .sony, .philips, .dial:
-            return dialAppNames
+            return androidPackageIds + dialAppNames
         }
     }
 
@@ -78,6 +88,8 @@ struct TizenApp: Identifiable, Hashable, Sendable {
             lgAppIds: ["youtube.leanback.v4", "youtube.leanback.v4.dev"],
             rokuAppIds: ["837"],
             dialAppNames: ["YouTube", "YouTubeTV"],
+            androidPackageIds: ["com.google.android.youtube.tv"],
+            androidDeepLinks: ["https://www.youtube.com"],
             castAppId: "233637DE",
             matchKeywords: ["youtube"],
             name: "YouTube",
@@ -92,7 +104,9 @@ struct TizenApp: Identifiable, Hashable, Sendable {
             fallbackAppIds: ["vV6pP5lK9k.MediaStationX", "MediaStationX"],
             lgAppIds: ["msx", "mediastationx", "com.msx.tv"],
             rokuAppIds: ["559862"],
-            dialAppNames: ["MediaStationX", "Media Station X", "tv.mediastationx.app"],
+            dialAppNames: ["MediaStationX", "Media Station X", "de.benzac.msx"],
+            androidPackageIds: ["de.benzac.msx"],
+            androidDeepLinks: ["msx://", "http://msx.benzac.de"],
             castAppId: nil,
             matchKeywords: ["media station x", "mediastation x", "mediastationx", "msx"],
             name: "MediaStation X",
@@ -107,7 +121,9 @@ struct TizenApp: Identifiable, Hashable, Sendable {
             fallbackAppIds: ["3201805016278", "111477001081", "iptvportal"],
             lgAppIds: ["iptvportal", "ru.iptvportal.tv", "com.iptvportal.app"],
             rokuAppIds: [],
-            dialAppNames: ["IPTVPortal", "IPTV Portal", "ru.iptvportal.android"],
+            dialAppNames: ["IPTVPortal", "IPTV Portal", "ru.iptvportal.stb"],
+            androidPackageIds: ["ru.iptvportal.stb", "ru.iptvportal.android", "com.iptvportal.app"],
+            androidDeepLinks: [],
             castAppId: nil,
             matchKeywords: ["iptv portal", "iptvportal", "iptv-portal", "иптв портал"],
             name: "IPTV Portal",
@@ -122,7 +138,9 @@ struct TizenApp: Identifiable, Hashable, Sendable {
             fallbackAppIds: ["com.lampa.tv", "Lampa"],
             lgAppIds: ["lampa", "lampa.app", "com.lampa.tv"],
             rokuAppIds: [],
-            dialAppNames: ["Lampa", "top.lampa.app"],
+            dialAppNames: ["Lampa", "top.rootu.lampa", "top.lampa.app"],
+            androidPackageIds: ["top.rootu.lampa", "top.lampa.app"],
+            androidDeepLinks: [],
             castAppId: nil,
             matchKeywords: ["lampa", "лампа"],
             name: "Lampa",
@@ -137,7 +155,9 @@ struct TizenApp: Identifiable, Hashable, Sendable {
             fallbackAppIds: ["3201811017309", "3201908018993"],
             lgAppIds: ["kinopoisk", "ru.kinopoisk.tv"],
             rokuAppIds: [],
-            dialAppNames: ["Kinopoisk", "ru.kinopoisk.tv"],
+            dialAppNames: ["Kinopoisk", "ru.kinopoisk"],
+            androidPackageIds: ["ru.kinopoisk", "ru.kinopoisk.tv"],
+            androidDeepLinks: ["https://hd.kinopoisk.ru"],
             castAppId: nil,
             matchKeywords: ["кинопоиск", "kinopoisk"],
             name: "Кинопоиск",
@@ -152,7 +172,9 @@ struct TizenApp: Identifiable, Hashable, Sendable {
             fallbackAppIds: ["111399000720", "ssiptv"],
             lgAppIds: ["ssiptv", "com.ssiptv.app"],
             rokuAppIds: [],
-            dialAppNames: ["SSIPTV", "SS IPTV"],
+            dialAppNames: ["SSIPTV", "SS IPTV", "com.ssiptv.app"],
+            androidPackageIds: ["com.ssiptv.app", "com.ssiptv.android"],
+            androidDeepLinks: [],
             castAppId: nil,
             matchKeywords: ["ss iptv", "ssiptv", "ss-iptv"],
             name: "SS IPTV",
@@ -167,7 +189,9 @@ struct TizenApp: Identifiable, Hashable, Sendable {
             fallbackAppIds: ["ottplayer", "111399001380"],
             lgAppIds: ["ottplayer", "tv.ottplayer.app", "ott-play"],
             rokuAppIds: [],
-            dialAppNames: ["OTTPlayer", "OTT Player", "ott-play"],
+            dialAppNames: ["OTTPlayer", "OTT Player", "tv.ottplayer.app"],
+            androidPackageIds: ["tv.ottplayer.app", "com.ottplayer"],
+            androidDeepLinks: [],
             castAppId: nil,
             matchKeywords: ["ottplayer", "ott player", "ott-play", "ott play"],
             name: "OTT Player",
@@ -182,7 +206,9 @@ struct TizenApp: Identifiable, Hashable, Sendable {
             fallbackAppIds: ["3201504002221", "3201908018950"],
             lgAppIds: ["ivi.client", "tv.ivi", "ru.ivi.client"],
             rokuAppIds: [],
-            dialAppNames: ["Ivi", "ru.ivi.client"],
+            dialAppNames: ["Ivi", "ru.ivi.client", "ru.digitalaccess.ivi"],
+            androidPackageIds: ["ru.ivi.client", "ru.digitalaccess.ivi"],
+            androidDeepLinks: ["https://www.ivi.ru"],
             castAppId: nil,
             matchKeywords: ["иви", "ivi"],
             name: "Иви",
@@ -198,6 +224,8 @@ struct TizenApp: Identifiable, Hashable, Sendable {
             lgAppIds: ["okko", "tv.okko", "ru.more.play"],
             rokuAppIds: [],
             dialAppNames: ["Okko", "tv.okko.androidtv"],
+            androidPackageIds: ["tv.okko.androidtv"],
+            androidDeepLinks: ["https://okko.tv"],
             castAppId: nil,
             matchKeywords: ["okko", "окко"],
             name: "Okko",
@@ -213,6 +241,8 @@ struct TizenApp: Identifiable, Hashable, Sendable {
             lgAppIds: ["vkvideo", "com.vk.vkvideo.tv"],
             rokuAppIds: [],
             dialAppNames: ["VKVideo", "VK Video", "com.vk.tv"],
+            androidPackageIds: ["com.vk.tv", "com.vk.vkvideo"],
+            androidDeepLinks: ["https://vkvideo.ru"],
             castAppId: nil,
             matchKeywords: ["vk видео", "vk video", "вк видео", "vkvideo"],
             name: "VK Видео",
@@ -228,6 +258,8 @@ struct TizenApp: Identifiable, Hashable, Sendable {
             lgAppIds: ["netflix"],
             rokuAppIds: ["12"],
             dialAppNames: ["Netflix"],
+            androidPackageIds: ["com.netflix.ninja"],
+            androidDeepLinks: ["https://www.netflix.com"],
             castAppId: "CA5E8412",
             matchKeywords: ["netflix"],
             name: "Netflix",
@@ -243,6 +275,8 @@ struct TizenApp: Identifiable, Hashable, Sendable {
             lgAppIds: ["amazon", "amazon.alexa.view"],
             rokuAppIds: ["13"],
             dialAppNames: ["AmazonInstantVideo", "PrimeVideo"],
+            androidPackageIds: ["com.amazon.amazonvideo.livingroom"],
+            androidDeepLinks: ["https://www.primevideo.com"],
             castAppId: nil,
             matchKeywords: ["prime video", "amazon prime", "prime"],
             name: "Prime Video",
@@ -258,6 +292,8 @@ struct TizenApp: Identifiable, Hashable, Sendable {
             lgAppIds: ["tv.twitch.tv.starscream", "twitch"],
             rokuAppIds: ["50539"],
             dialAppNames: ["Twitch", "tv.twitch.android.app"],
+            androidPackageIds: ["tv.twitch.android.app"],
+            androidDeepLinks: ["https://www.twitch.tv"],
             castAppId: "D87158E6",
             matchKeywords: ["twitch"],
             name: "Twitch",
@@ -273,6 +309,8 @@ struct TizenApp: Identifiable, Hashable, Sendable {
             lgAppIds: ["cdp-30", "plex"],
             rokuAppIds: ["13535"],
             dialAppNames: ["Plex", "com.plexapp.android"],
+            androidPackageIds: ["com.plexapp.android"],
+            androidDeepLinks: [],
             castAppId: "9AC194DC",
             matchKeywords: ["plex"],
             name: "Plex",
@@ -288,6 +326,8 @@ struct TizenApp: Identifiable, Hashable, Sendable {
             lgAppIds: ["spotify-beehive", "spotify"],
             rokuAppIds: ["22297"],
             dialAppNames: ["Spotify"],
+            androidPackageIds: ["com.spotify.tv.android"],
+            androidDeepLinks: ["https://open.spotify.com"],
             castAppId: "CC32E753",
             matchKeywords: ["spotify"],
             name: "Spotify",
@@ -303,6 +343,8 @@ struct TizenApp: Identifiable, Hashable, Sendable {
             lgAppIds: ["com.apple.appletv"],
             rokuAppIds: ["551012"],
             dialAppNames: ["AppleTV"],
+            androidPackageIds: ["com.apple.atve.androidtv.appletv"],
+            androidDeepLinks: [],
             castAppId: nil,
             matchKeywords: ["apple tv"],
             name: "Apple TV",
@@ -318,6 +360,8 @@ struct TizenApp: Identifiable, Hashable, Sendable {
             lgAppIds: ["com.webos.app.browser"],
             rokuAppIds: [],
             dialAppNames: ["Browser"],
+            androidPackageIds: ["com.tcl.browser", "com.google.android.tv.browser", "com.android.tv.browser"],
+            androidDeepLinks: ["https://www.google.com"],
             castAppId: nil,
             matchKeywords: ["internet", "browser", "браузер", "web", "веб"],
             name: "Browser",

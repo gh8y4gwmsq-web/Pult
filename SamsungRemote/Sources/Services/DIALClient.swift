@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 actor DIALClient {
@@ -7,6 +8,8 @@ actor DIALClient {
     private var activeDevice: TVDevice?
     private var isOnline: Bool = false
     private var monitorTask: Task<Void, Never>?
+    private var androidRemoteClient: AndroidTVRemoteClient?
+    private var usesAndroidRemoteV2: Bool = false
 
     init(onEvent: @escaping @Sendable (WebSocketClientEvent) -> Void) {
         self.onEvent = onEvent
@@ -16,27 +19,28 @@ actor DIALClient {
         self.session = URLSession(configuration: config)
     }
 
-    func connect(to device: TVDevice) {
-        monitorTask?.cancel()
+    func connect(to device: TVDevice, forcePairing: Bool = false) {
+        tearDown()
         activeDevice = device
-        isOnline = false
         emit(.statusChanged(.connecting))
 
         monitorTask = Task { [weak self] in
-            await self?.runHealthLoop(device: device)
+            await self?.detectAndConnect(device: device, forcePairing: forcePairing)
         }
     }
 
     func disconnect() {
-        monitorTask?.cancel()
-        monitorTask = nil
+        tearDown()
         activeDevice = nil
-        isOnline = false
         emit(.statusChanged(.disconnected))
     }
 
     func ensureConnected() async {
         guard let device = activeDevice else { return }
+        if usesAndroidRemoteV2, let androidRemoteClient {
+            await androidRemoteClient.ensureConnected()
+            return
+        }
         if await probe(device) {
             if !isOnline {
                 isOnline = true
@@ -47,8 +51,38 @@ actor DIALClient {
         }
     }
 
-    /// Launches an app using UPnP DIAL (works across Android TV / Google TV :8008, Fire TV, Vizio, Panasonic, Samsung, LG, Sony).
-    func launchApp(dialAppNames: [String], for device: TVDevice? = nil) async -> AppLaunchResult {
+    func submitPairingCode(_ code: String) async -> AndroidTVPairingSubmitResult {
+        guard let androidRemoteClient else {
+            return .failed("Android TV Remote v2 не активен")
+        }
+        return await androidRemoteClient.submitPairingCode(code)
+    }
+
+    func cancelPairing() async {
+        await androidRemoteClient?.cancelPairing()
+    }
+
+    func sendKey(_ key: RemoteKey) async -> Bool {
+        guard usesAndroidRemoteV2, let androidRemoteClient else { return false }
+        return await androidRemoteClient.sendKey(key)
+    }
+
+    func sendInputString(_ text: String, finishInput: Bool = false) async -> Bool {
+        guard usesAndroidRemoteV2, let androidRemoteClient else { return false }
+        return await androidRemoteClient.sendInputString(text, finishInput: finishInput)
+    }
+
+    func sendInputEnd() async -> Bool {
+        guard usesAndroidRemoteV2, let androidRemoteClient else { return false }
+        return await androidRemoteClient.sendInputEnd()
+    }
+
+    /// Launches an app using UPnP DIAL or Android TV Remote v2 AppLink Intent.
+    func launchApp(
+        dialAppNames: [String],
+        androidLinks: [String] = [],
+        for device: TVDevice? = nil
+    ) async -> AppLaunchResult {
         guard let target = device ?? activeDevice else { return .failed("ТВ не выбран") }
 
         let baseCandidates = candidateBaseURLs(for: target)
@@ -72,10 +106,47 @@ actor DIALClient {
                 }
             }
         }
-        return .failed("DIAL не ответил на запуск приложения")
+
+        if usesAndroidRemoteV2, let androidRemoteClient {
+            for link in androidLinks {
+                if await androidRemoteClient.launchAppLink(link) {
+                    return .sentNoAck
+                }
+            }
+        }
+
+        return .failed("Не удалось запустить приложение")
     }
 
-    // MARK: - Helpers
+    // MARK: - Protocol Detection & Helpers
+
+    private func detectAndConnect(device: TVDevice, forcePairing: Bool) async {
+        let openPorts = await Task.detached(priority: .userInitiated) {
+            Self.probeAndroidRemotePorts(ip: device.ipAddress)
+        }.value
+
+        if Task.isCancelled { return }
+
+        if openPorts.contains(6466) || openPorts.contains(6467) || device.port == 6466 || device.port == 6467 {
+            usesAndroidRemoteV2 = true
+            let remote = AndroidTVRemoteClient { [weak self] event in
+                Task { [weak self] in
+                    await self?.forwardRemoteEvent(event)
+                }
+            }
+            self.androidRemoteClient = remote
+            await remote.connect(to: device, forcePairing: forcePairing)
+            return
+        }
+
+        usesAndroidRemoteV2 = false
+        await runHealthLoop(device: device)
+    }
+
+    private func forwardRemoteEvent(_ event: WebSocketClientEvent) {
+        guard usesAndroidRemoteV2 else { return }
+        emit(event)
+    }
 
     private func candidateBaseURLs(for device: TVDevice) -> [String] {
         var urls: [String] = []
@@ -158,7 +229,62 @@ actor DIALClient {
         }
     }
 
+    private func tearDown() {
+        monitorTask?.cancel()
+        monitorTask = nil
+        if let androidRemoteClient {
+            Task {
+                await androidRemoteClient.disconnect(userInitiated: true)
+            }
+        }
+        androidRemoteClient = nil
+        usesAndroidRemoteV2 = false
+        isOnline = false
+    }
+
     private func emit(_ event: WebSocketClientEvent) {
         onEvent(event)
+    }
+
+    private nonisolated static func probeAndroidRemotePorts(ip: String) -> Set<UInt16> {
+        var addrIn = in_addr()
+        guard Darwin.inet_pton(AF_INET, ip, &addrIn) == 1 else { return [] }
+
+        var open = Set<UInt16>()
+        for port in [UInt16(6466), UInt16(6467)] {
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+            guard fd >= 0 else { continue }
+
+            let flags = Darwin.fcntl(fd, F_GETFL, 0)
+            _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            addr.sin_addr = addrIn
+
+            let res = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if res == 0 {
+                open.insert(port)
+            } else if errno == EINPROGRESS {
+                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                if Darwin.poll(&pfd, 1, 360) > 0 {
+                    var sockErr: Int32 = 0
+                    var len = socklen_t(MemoryLayout<Int32>.size)
+                    if Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &sockErr, &len) == 0,
+                       sockErr == 0,
+                       (pfd.revents & Int16(POLLOUT)) != 0 {
+                        open.insert(port)
+                    }
+                }
+            }
+            Darwin.close(fd)
+        }
+        return open
     }
 }
