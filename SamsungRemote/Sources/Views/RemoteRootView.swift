@@ -97,7 +97,7 @@ struct RemoteRootView: View {
                     .frame(width: 20, height: 20)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(viewModel.activeDevice?.name ?? "Добавить Samsung TV")
+                        Text(viewModel.activeDevice?.name ?? "Выбрать телевизор")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
@@ -270,14 +270,20 @@ struct RemoteRootView: View {
             viewModel.showDeviceSheet = true
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: "dot.radiowaves.left.and.right")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(GlassPalette.accentCyan)
+                if viewModel.isScanning {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(GlassPalette.accentCyan)
+                } else {
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(GlassPalette.accentCyan)
+                }
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Подключите телевизор по Wi-Fi")
+                    Text(viewModel.isScanning ? "Автопоиск телевизоров в Wi-Fi…" : "Подключите телевизор по Wi-Fi")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
-                    Text("Samsung, LG, Roku, Sony, Philips или DIAL")
+                    Text("Samsung, LG, Roku, Sony, Philips и Android/DIAL")
                         .font(.caption2)
                         .foregroundStyle(.white.opacity(0.6))
                 }

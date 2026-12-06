@@ -1,38 +1,42 @@
 import SwiftUI
 
 enum GlassPalette {
-    static let canvasTop = Color(red: 0.028, green: 0.036, blue: 0.064)
-    static let canvasMid = Color(red: 0.018, green: 0.022, blue: 0.038)
-    static let canvasBottom = Color(red: 0.008, green: 0.010, blue: 0.018)
+    static var canvasTop: Color { Color(red: 0.028, green: 0.036, blue: 0.064) }
+    static var canvasMid: Color { Color(red: 0.018, green: 0.022, blue: 0.038) }
+    static var canvasBottom: Color { Color(red: 0.008, green: 0.010, blue: 0.018) }
 
-    static let surfaceTint = Color.white.opacity(0.055)
-    static let surfaceElevated = Color.white.opacity(0.105)
-    static let accentCyan = Color(red: 0.31, green: 0.78, blue: 1.0)
-    static let accentIndigo = Color(red: 0.38, green: 0.44, blue: 0.98)
-    static let onlineGreen = Color(red: 0.24, green: 0.90, blue: 0.58)
-    static let warningAmber = Color(red: 1.0, green: 0.74, blue: 0.28)
-    static let dangerRose = Color(red: 1.0, green: 0.36, blue: 0.44)
+    static var surfaceTint: Color { Color.white.opacity(0.055) }
+    static var surfaceElevated: Color { Color.white.opacity(0.105) }
+    static var accentCyan: Color { Color(red: 0.31, green: 0.78, blue: 1.0) }
+    static var accentIndigo: Color { Color(red: 0.38, green: 0.44, blue: 0.98) }
+    static var onlineGreen: Color { Color(red: 0.24, green: 0.90, blue: 0.58) }
+    static var warningAmber: Color { Color(red: 1.0, green: 0.74, blue: 0.28) }
+    static var dangerRose: Color { Color(red: 1.0, green: 0.36, blue: 0.44) }
 
-    static let specularStroke = LinearGradient(
-        colors: [
-            Color.white.opacity(0.44),
-            Color.white.opacity(0.11),
-            Color.white.opacity(0.03),
-            Color.white.opacity(0.22)
-        ],
-        startPoint: .topLeading,
-        endPoint: .bottomTrailing
-    )
+    static var specularStroke: LinearGradient {
+        LinearGradient(
+            colors: [
+                Color.white.opacity(0.44),
+                Color.white.opacity(0.11),
+                Color.white.opacity(0.03),
+                Color.white.opacity(0.22)
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
 
-    static let topGlint = LinearGradient(
-        colors: [
-            Color.white.opacity(0.17),
-            Color.white.opacity(0.035),
-            Color.clear
-        ],
-        startPoint: .top,
-        endPoint: .bottom
-    )
+    static var topGlint: LinearGradient {
+        LinearGradient(
+            colors: [
+                Color.white.opacity(0.17),
+                Color.white.opacity(0.035),
+                Color.clear
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
 }
 
 /// SDK-safe Liquid Glass surface built with native SwiftUI materials, specular edge gradients, and depth shadows.

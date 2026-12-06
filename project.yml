@@ -69,6 +69,7 @@ targets:
           - _webostv._tcp
           - _googlecast._tcp
           - _androidtvremote2._tcp
+          - _airplay._tcp
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
     settings:

@@ -22,11 +22,12 @@ enum DiscoveryError: LocalizedError, Sendable {
     }
 }
 
-private struct SSDPCandidate: Hashable, Sendable {
+private struct DiscoveryCandidate: Hashable, Sendable {
     let ip: String
     let locationURL: String?
     let serverHeader: String?
     let searchTarget: String?
+    let openPorts: Set<UInt16>
 }
 
 private struct SamsungRESTInfoResponse: Decodable, Sendable {
@@ -57,47 +58,86 @@ private struct SamsungRESTInfoResponse: Decodable, Sendable {
 
 actor TVDiscoveryService {
     private let session: URLSession
+    private static let tvProbePorts: [UInt16] = [8001, 3001, 3000, 8060, 8008, 1925, 1926, 80]
 
     init() {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 2.6
-        config.timeoutIntervalForResource = 3.6
+        config.timeoutIntervalForRequest = 2.4
+        config.timeoutIntervalForResource = 3.2
         config.waitsForConnectivity = false
         self.session = URLSession(configuration: config)
     }
 
-    /// Discovers Smart TVs of multiple brands (Samsung, LG webOS, Roku, Sony Bravia, Philips, Google TV / DIAL)
-    /// via SSDP multicast (239.255.255.250:1900) and Bonjour mDNS browsing, then probes each IP for brand/model/MAC/DIAL URL.
+    /// Discovers ALL Smart TVs on the local Wi-Fi network using 3 parallel layers:
+    /// 1. SSDP multicast (239.255.255.250:1900) across local interfaces
+    /// 2. Bonjour mDNS browsing (_samsungmsf._tcp, _webostv._tcp, _googlecast._tcp, _androidtvremote2._tcp, _airplay._tcp)
+    /// 3. Active /24 LAN TCP port sweep across Smart TV ports (works even if router blocks multicast/mDNS)
     func discoverTVs(timeoutSeconds: Double = 3.2) async -> [TVDevice] {
         async let ssdpTask = Task.detached(priority: .userInitiated) {
             Self.performSSDPSearch(timeoutSeconds: timeoutSeconds)
         }.value
-        async let mdnsTask = discoverViaBonjour(timeoutSeconds: min(timeoutSeconds, 2.6))
 
-        let (ssdpCandidates, mdnsIPs) = await (ssdpTask, mdnsTask)
+        async let mdnsTask = BonjourTVScanner.discoverIPs(timeoutSeconds: min(timeoutSeconds, 2.4))
 
-        var candidatesByIP: [String: SSDPCandidate] = [:]
+        async let subnetTask = performSubnetPortSweep(timeoutMs: 185)
+
+        let (ssdpCandidates, mdnsIPs, subnetOpenPortsByIP) = await (ssdpTask, mdnsTask, subnetTask)
+
+        var mergedByIP: [String: DiscoveryCandidate] = [:]
+
         for item in ssdpCandidates {
-            if let existing = candidatesByIP[item.ip] {
-                candidatesByIP[item.ip] = SSDPCandidate(
+            if let existing = mergedByIP[item.ip] {
+                mergedByIP[item.ip] = DiscoveryCandidate(
                     ip: item.ip,
                     locationURL: existing.locationURL ?? item.locationURL,
                     serverHeader: existing.serverHeader ?? item.serverHeader,
-                    searchTarget: existing.searchTarget ?? item.searchTarget
+                    searchTarget: existing.searchTarget ?? item.searchTarget,
+                    openPorts: existing.openPorts.union(item.openPorts)
                 )
             } else {
-                candidatesByIP[item.ip] = item
+                mergedByIP[item.ip] = item
             }
         }
-        for ip in mdnsIPs where candidatesByIP[ip] == nil {
-            candidatesByIP[ip] = SSDPCandidate(ip: ip, locationURL: nil, serverHeader: nil, searchTarget: nil)
+
+        for ip in mdnsIPs {
+            if let existing = mergedByIP[ip] {
+                mergedByIP[ip] = existing
+            } else {
+                mergedByIP[ip] = DiscoveryCandidate(
+                    ip: ip,
+                    locationURL: nil,
+                    serverHeader: nil,
+                    searchTarget: nil,
+                    openPorts: []
+                )
+            }
         }
 
-        guard !candidatesByIP.isEmpty else { return [] }
+        for (ip, openPorts) in subnetOpenPortsByIP {
+            if let existing = mergedByIP[ip] {
+                mergedByIP[ip] = DiscoveryCandidate(
+                    ip: ip,
+                    locationURL: existing.locationURL,
+                    serverHeader: existing.serverHeader,
+                    searchTarget: existing.searchTarget,
+                    openPorts: existing.openPorts.union(openPorts)
+                )
+            } else {
+                mergedByIP[ip] = DiscoveryCandidate(
+                    ip: ip,
+                    locationURL: nil,
+                    serverHeader: nil,
+                    searchTarget: nil,
+                    openPorts: openPorts
+                )
+            }
+        }
+
+        guard !mergedByIP.isEmpty else { return [] }
 
         var found: [TVDevice] = []
         await withTaskGroup(of: TVDevice?.self) { group in
-            for candidate in candidatesByIP.values {
+            for candidate in mergedByIP.values {
                 group.addTask { [weak self] in
                     guard let self else { return nil }
                     return await self.probeCandidate(candidate)
@@ -115,7 +155,12 @@ actor TVDiscoveryService {
             let key = "\(device.brand.rawValue)|\(device.ipAddress)"
             return seenKeys.insert(key).inserted
         }
-        return unique.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        return unique.sorted {
+            if $0.name == $1.name {
+                return $0.ipAddress < $1.ipAddress
+            }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
     }
 
     /// Probes a manually entered IP address (auto-detecting brand when preferredBrand == nil).
@@ -134,7 +179,7 @@ actor TVDiscoveryService {
             case .samsung:
                 if let dev = try? await fetchSamsungInfo(ipAddress: cleanIP) { return dev }
             case .lg:
-                if let dev = await probeLGWebOS(ipAddress: cleanIP, ssdpXML: nil) { return dev }
+                if let dev = await probeLGWebOS(ipAddress: cleanIP, ssdpXML: nil, knownOpenPorts: []) { return dev }
             case .roku:
                 if let dev = await probeRoku(ipAddress: cleanIP) { return dev }
             case .sony:
@@ -147,7 +192,17 @@ actor TVDiscoveryService {
             throw DiscoveryError.unreachable(cleanIP)
         }
 
-        let candidate = SSDPCandidate(ip: cleanIP, locationURL: nil, serverHeader: nil, searchTarget: nil)
+        let openPorts = await Task.detached(priority: .userInitiated) {
+            Self.probeOpenPortsPOSIX(ip: cleanIP, ports: Self.tvProbePorts, timeoutMs: 450)
+        }.value
+
+        let candidate = DiscoveryCandidate(
+            ip: cleanIP,
+            locationURL: nil,
+            serverHeader: nil,
+            searchTarget: nil,
+            openPorts: openPorts
+        )
         if let detected = await probeCandidate(candidate) {
             return detected
         }
@@ -217,45 +272,65 @@ actor TVDiscoveryService {
 
     // MARK: - Multi-Brand Candidate Probe
 
-    private func probeCandidate(_ candidate: SSDPCandidate) async -> TVDevice? {
+    private func probeCandidate(_ candidate: DiscoveryCandidate) async -> TVDevice? {
         let ip = candidate.ip
+        let openPorts = candidate.openPorts
+        let hasSSDPOrMDNS = candidate.locationURL != nil || openPorts.isEmpty
+
         let locationXML = await fetchLocationMetadata(from: candidate.locationURL)
 
         // 1. Samsung Tizen (:8001)
-        if let samsung = try? await fetchSamsungInfo(ipAddress: ip) {
-            var updated = samsung
-            updated.dialApplicationURL = locationXML?.applicationURL
-            return updated
+        if openPorts.contains(8001) || hasSSDPOrMDNS {
+            if let samsung = try? await fetchSamsungInfo(ipAddress: ip) {
+                var updated = samsung
+                updated.dialApplicationURL = locationXML?.applicationURL
+                return updated
+            }
         }
 
         // 2. Roku ECP (:8060)
-        if let roku = await probeRoku(ipAddress: ip) {
-            return roku
+        if openPorts.contains(8060) || hasSSDPOrMDNS {
+            if let roku = await probeRoku(ipAddress: ip) {
+                return roku
+            }
         }
 
         // 3. LG webOS (ports 3001 / 3000 or SSDP hint)
         let hintedLG = (candidate.serverHeader?.localizedCaseInsensitiveContains("webos") == true) ||
             (candidate.searchTarget?.localizedCaseInsensitiveContains("lge-com") == true) ||
             (locationXML?.manufacturer?.localizedCaseInsensitiveContains("LG") == true)
-        if let lg = await probeLGWebOS(ipAddress: ip, ssdpXML: locationXML, skipPortProbeIfHinted: hintedLG) {
-            return lg
+        if openPorts.contains(3001) || openPorts.contains(3000) || hintedLG || hasSSDPOrMDNS {
+            if let lg = await probeLGWebOS(
+                ipAddress: ip,
+                ssdpXML: locationXML,
+                knownOpenPorts: openPorts,
+                skipPortProbeIfHinted: hintedLG
+            ) {
+                return lg
+            }
         }
 
-        // 4. Sony Bravia (/sony/system)
+        // 4. Sony Bravia (/sony/system on port 80)
         let hintedSony = (candidate.searchTarget?.localizedCaseInsensitiveContains("sony") == true) ||
             (locationXML?.manufacturer?.localizedCaseInsensitiveContains("Sony") == true)
-        if let sony = await probeSonyBravia(ipAddress: ip, psk: nil, ssdpXML: locationXML, hinted: hintedSony) {
-            return sony
+        if openPorts.contains(80) || hintedSony || hasSSDPOrMDNS {
+            if let sony = await probeSonyBravia(ipAddress: ip, psk: nil, ssdpXML: locationXML, hinted: hintedSony) {
+                return sony
+            }
         }
 
         // 5. Philips JointSpace (:1925 / :1926)
-        if let philips = await probePhilips(ipAddress: ip, ssdpXML: locationXML) {
-            return philips
+        if openPorts.contains(1925) || openPorts.contains(1926) || hasSSDPOrMDNS {
+            if let philips = await probePhilips(ipAddress: ip, ssdpXML: locationXML) {
+                return philips
+            }
         }
 
-        // 6. Google Cast / Universal DIAL (:8008 or SSDP Application-URL)
-        if let dial = await probeGoogleCastOrDIAL(ipAddress: ip, locationURL: candidate.locationURL, ssdpXML: locationXML) {
-            return dial
+        // 6. Google Cast / Android TV / Universal DIAL (:8008 or SSDP Application-URL)
+        if openPorts.contains(8008) || locationXML?.applicationURL != nil || candidate.locationURL != nil {
+            if let dial = await probeGoogleCastOrDIAL(ipAddress: ip, locationURL: candidate.locationURL, ssdpXML: locationXML) {
+                return dial
+            }
         }
 
         return nil
@@ -269,7 +344,7 @@ actor TVDiscoveryService {
         }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        request.timeoutInterval = 2.2
+        request.timeoutInterval = 2.0
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
 
         let (data, response) = try await session.data(for: request)
@@ -300,10 +375,19 @@ actor TVDiscoveryService {
     private func probeLGWebOS(
         ipAddress: String,
         ssdpXML: UPnPDeviceXML?,
+        knownOpenPorts: Set<UInt16>,
         skipPortProbeIfHinted: Bool = false
     ) async -> TVDevice? {
-        let port3001Open = await isTCPPortOpen(ip: ipAddress, port: 3001, timeout: 0.9)
-        let port3000Open = port3001Open ? true : await isTCPPortOpen(ip: ipAddress, port: 3000, timeout: 0.9)
+        var port3001Open = knownOpenPorts.contains(3001)
+        var port3000Open = knownOpenPorts.contains(3000)
+
+        if !port3001Open && !port3000Open && !skipPortProbeIfHinted {
+            let probed = await Task.detached(priority: .userInitiated) {
+                Self.probeOpenPortsPOSIX(ip: ipAddress, ports: [3001, 3000], timeoutMs: 450)
+            }.value
+            port3001Open = probed.contains(3001)
+            port3000Open = probed.contains(3000)
+        }
 
         guard port3001Open || port3000Open || skipPortProbeIfHinted else {
             return nil
@@ -327,7 +411,7 @@ actor TVDiscoveryService {
     private func probeRoku(ipAddress: String) async -> TVDevice? {
         guard let url = URL(string: "http://\(ipAddress):8060/query/device-info") else { return nil }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 2.0
+        req.timeoutInterval = 1.8
 
         guard let (data, response) = try? await session.data(for: req),
               let http = response as? HTTPURLResponse,
@@ -370,7 +454,7 @@ actor TVDiscoveryService {
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 2.0
+        req.timeoutInterval = 1.5
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let psk, !psk.isEmpty {
             req.setValue(psk, forHTTPHeaderField: "X-Auth-PSK")
@@ -396,14 +480,18 @@ actor TVDiscoveryService {
             return nil
         }
 
+        // Verify JSON-RPC payload looks like a Bravia response when unauthenticated/200
         var model = ssdpXML?.modelName ?? "BRAVIA"
+        var verifiedBravia = (http.statusCode == 401 || http.statusCode == 403)
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let result = json["result"] as? [[String: Any]],
-           let first = result.first,
-           let parsedModel = first["modelName"] as? String,
-           !parsedModel.isEmpty {
-            model = parsedModel
+           let first = result.first {
+            verifiedBravia = true
+            if let parsedModel = first["modelName"] as? String, !parsedModel.isEmpty {
+                model = parsedModel
+            }
         }
+        guard verifiedBravia || hinted else { return nil }
 
         return TVDevice(
             brand: .sony,
@@ -421,14 +509,14 @@ actor TVDiscoveryService {
     private func probePhilips(ipAddress: String, ssdpXML: UPnPDeviceXML? = nil) async -> TVDevice? {
         let delegate = LocalTVTLSSessionDelegate(allowedHost: ipAddress, allowedPorts: [1926])
         let tlsConfig = URLSessionConfiguration.ephemeral
-        tlsConfig.timeoutIntervalForRequest = 1.8
+        tlsConfig.timeoutIntervalForRequest = 1.6
         let tlsSession = URLSession(configuration: tlsConfig, delegate: delegate, delegateQueue: nil)
         defer { tlsSession.invalidateAndCancel() }
 
         for (base, port) in [("http://\(ipAddress):1925", 1925), ("https://\(ipAddress):1926", 1926)] {
             guard let url = URL(string: "\(base)/6/system") else { continue }
             var req = URLRequest(url: url)
-            req.timeoutInterval = 1.8
+            req.timeoutInterval = 1.6
             if let (data, response) = try? await tlsSession.data(for: req),
                let http = response as? HTTPURLResponse,
                (200..<300).contains(http.statusCode),
@@ -455,10 +543,9 @@ actor TVDiscoveryService {
         locationURL: String?,
         ssdpXML: UPnPDeviceXML? = nil
     ) async -> TVDevice? {
-        // 1. Check Google TV / Android TV / Chromecast Cast endpoint (:8008/setup/eureka_info)
         if let castURL = URL(string: "http://\(ipAddress):8008/setup/eureka_info") {
             var req = URLRequest(url: castURL)
-            req.timeoutInterval = 1.8
+            req.timeoutInterval = 1.6
             if let (data, response) = try? await session.data(for: req),
                let http = response as? HTTPURLResponse,
                (200..<300).contains(http.statusCode),
@@ -479,8 +566,7 @@ actor TVDiscoveryService {
             }
         }
 
-        // 2. Check SSDP UPnP device XML + DIAL Application-URL
-        if let ssdpXML, ssdpXML.applicationURL != nil || locationURL != nil {
+        if let ssdpXML, ssdpXML.applicationURL != nil {
             let manufacturer = ssdpXML.manufacturer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let fallbackName = manufacturer.isEmpty ? "Smart TV (DIAL)" : "\(manufacturer) TV"
             return TVDevice(
@@ -493,6 +579,24 @@ actor TVDiscoveryService {
                 osVersion: "DIAL",
                 dialApplicationURL: ssdpXML.applicationURL
             )
+        }
+
+        if locationURL != nil, let ssdpXML {
+            let mfg = ssdpXML.manufacturer?.lowercased() ?? ""
+            if mfg.contains("hisense") || mfg.contains("tcl") || mfg.contains("panasonic") ||
+                mfg.contains("vizio") || mfg.contains("sharp") || mfg.contains("xiaomi") ||
+                mfg.contains("google") || mfg.contains("toshiba") || mfg.contains("haier") {
+                return TVDevice(
+                    brand: .dial,
+                    tvUUID: ssdpXML.udn,
+                    name: ssdpXML.friendlyName ?? "\(ssdpXML.manufacturer ?? "Smart") TV",
+                    modelName: ssdpXML.modelName ?? "Smart TV",
+                    ipAddress: ipAddress,
+                    macAddress: nil,
+                    osVersion: "UPnP / DIAL",
+                    dialApplicationURL: ssdpXML.applicationURL
+                )
+            }
         }
 
         return nil
@@ -511,7 +615,7 @@ actor TVDiscoveryService {
     private func fetchLocationMetadata(from locationURL: String?) async -> UPnPDeviceXML? {
         guard let locationURL, let url = URL(string: locationURL) else { return nil }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 2.0
+        req.timeoutInterval = 1.8
         guard let (data, response) = try? await session.data(for: req),
               let http = response as? HTTPURLResponse,
               (200..<300).contains(http.statusCode) else {
@@ -532,190 +636,200 @@ actor TVDiscoveryService {
         )
     }
 
-    // MARK: - TCP Port Reachability Helper
+    // MARK: - Active /24 Wi-Fi Subnet Sweep (POSIX Non-Blocking Multi-Port Probe)
 
-    private func isTCPPortOpen(ip: String, port: UInt16, timeout: Double) async -> Bool {
-        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return false }
-        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(ip), port: nwPort)
-        let connection = NWConnection(to: endpoint, using: .tcp)
+    private func performSubnetPortSweep(timeoutMs: Int32) async -> [String: Set<UInt16>] {
+        let hosts = Self.localWiFiSubnetHostIPs()
+        guard !hosts.isEmpty else { return [:] }
 
-        return await withTaskGroup(of: Bool.self) { group in
-            group.addTask {
-                await withCheckedContinuation { continuation in
-                    final class ResumeOnce: @unchecked Sendable {
-                        private let lock = NSLock()
-                        private var didResume = false
-                        private let cont: CheckedContinuation<Bool, Never>
-                        init(_ cont: CheckedContinuation<Bool, Never>) { self.cont = cont }
-                        func resume(_ value: Bool) {
-                            lock.lock()
-                            defer { lock.unlock() }
-                            guard !didResume else { return }
-                            didResume = true
-                            cont.resume(returning: value)
-                        }
+        let ports = Self.tvProbePorts
+        var openByIP: [String: Set<UInt16>] = [:]
+        let batchSize = 24
+
+        var index = 0
+        while index < hosts.count {
+            let end = min(index + batchSize, hosts.count)
+            let chunk = Array(hosts[index..<end])
+            index = end
+
+            await withTaskGroup(of: (String, Set<UInt16>).self) { group in
+                for ip in chunk {
+                    group.addTask {
+                        let openPorts = Self.probeOpenPortsPOSIX(ip: ip, ports: ports, timeoutMs: timeoutMs)
+                        return (ip, openPorts)
                     }
-
-                    let box = ResumeOnce(continuation)
-                    connection.stateUpdateHandler = { state in
-                        switch state {
-                        case .ready:
-                            connection.cancel()
-                            box.resume(true)
-                        case .failed, .cancelled:
-                            box.resume(false)
-                        default:
-                            break
-                        }
-                    }
-                    connection.start(queue: DispatchQueue(label: "com.samsungremote.tcpprobe.\(port)"))
+                }
+                for await (ip, openPorts) in group where !openPorts.isEmpty {
+                    openByIP[ip] = openPorts
                 }
             }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(timeout))
-                connection.cancel()
-                return false
-            }
-
-            let first = await group.next() ?? false
-            group.cancelAll()
-            return first
         }
+
+        return openByIP
     }
 
-    // MARK: - Bonjour mDNS Discovery (NWBrowser)
+    /// Simultaneously checks multiple TCP ports on one IP using non-blocking BSD sockets + a single poll() pass.
+    private nonisolated static func probeOpenPortsPOSIX(ip: String, ports: [UInt16], timeoutMs: Int32) -> Set<UInt16> {
+        guard !ports.isEmpty else { return [] }
 
-    private func discoverViaBonjour(timeoutSeconds: Double) async -> [String] {
-        let serviceTypes = [
-            "_samsungmsf._tcp",
-            "_webostv._tcp",
-            "_googlecast._tcp",
-            "_androidtvremote2._tcp"
-        ]
+        var targetInAddr = in_addr()
+        guard Darwin.inet_pton(AF_INET, ip, &targetInAddr) == 1 else { return [] }
 
-        var allIPs = Set<String>()
-        await withTaskGroup(of: [String].self) { group in
-            for serviceType in serviceTypes {
-                group.addTask {
-                    await Self.browseBonjourService(type: serviceType, timeoutSeconds: timeoutSeconds)
+        var sockets: [Int32] = []
+        var activePorts: [UInt16] = []
+        sockets.reserveCapacity(ports.count)
+        activePorts.reserveCapacity(ports.count)
+
+        var openPorts = Set<UInt16>()
+
+        for port in ports {
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+            guard fd >= 0 else { continue }
+
+            let flags = Darwin.fcntl(fd, F_GETFL, 0)
+            _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+
+            var noSigPipe: Int32 = 1
+            _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            addr.sin_addr = targetInAddr
+
+            let res = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
-            for await ips in group {
-                allIPs.formUnion(ips)
+
+            if res == 0 {
+                openPorts.insert(port)
+                Darwin.close(fd)
+            } else if errno == EINPROGRESS {
+                sockets.append(fd)
+                activePorts.append(port)
+            } else {
+                Darwin.close(fd)
             }
         }
-        return Array(allIPs)
+
+        guard !sockets.isEmpty else { return openPorts }
+        defer {
+            for fd in sockets where fd >= 0 {
+                Darwin.close(fd)
+            }
+        }
+
+        var pollFds: [pollfd] = sockets.map { pollfd(fd: $0, events: Int16(POLLOUT), revents: 0) }
+        var remainingMs = timeoutMs
+        var unresolved = sockets.count
+
+        while remainingMs > 0 && unresolved > 0 {
+            if Task.isCancelled { break }
+            let startTick = DispatchTime.now().uptimeNanoseconds
+            let count = pollFds.withUnsafeMutableBufferPointer { buf -> Int32 in
+                guard let base = buf.baseAddress else { return -1 }
+                return Darwin.poll(base, nfds_t(buf.count), min(remainingMs, 60))
+            }
+
+            let elapsedMs = Int32((DispatchTime.now().uptimeNanoseconds - startTick) / 1_000_000)
+            remainingMs -= max(elapsedMs, 15)
+
+            guard count > 0 else {
+                if count < 0 && errno != EINTR { break }
+                continue
+            }
+
+            for i in 0..<pollFds.count where pollFds[i].fd >= 0 && pollFds[i].revents != 0 {
+                var sockErr: Int32 = 0
+                var len = socklen_t(MemoryLayout<Int32>.size)
+                let gs = Darwin.getsockopt(pollFds[i].fd, SOL_SOCKET, SO_ERROR, &sockErr, &len)
+                if gs == 0 && sockErr == 0 && (pollFds[i].revents & Int16(POLLOUT)) != 0 {
+                    openPorts.insert(activePorts[i])
+                }
+                Darwin.close(pollFds[i].fd)
+                sockets[i] = -1
+                pollFds[i].fd = -1
+                unresolved -= 1
+            }
+        }
+
+        return openPorts
     }
 
-    private nonisolated static func browseBonjourService(type: String, timeoutSeconds: Double) async -> [String] {
-        final class Collector: @unchecked Sendable {
-            private let lock = NSLock()
-            private var endpoints: [NWEndpoint] = []
-            func add(_ endpoint: NWEndpoint) {
-                lock.lock()
-                endpoints.append(endpoint)
-                lock.unlock()
+    private nonisolated static func localWiFiIPv4Addresses() -> [(name: String, ip: in_addr)] {
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard Darwin.getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else {
+            return []
+        }
+        defer { Darwin.freeifaddrs(first) }
+
+        var results: [(String, in_addr)] = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+
+        while let ifa = cursor?.pointee {
+            defer { cursor = ifa.ifa_next }
+
+            guard let sa = ifa.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let flags = Int32(ifa.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            guard isUp && !isLoopback else { continue }
+
+            let name = String(cString: ifa.ifa_name)
+            var sin = sockaddr_in()
+            let copySize = min(Int(sa.pointee.sa_len), MemoryLayout<sockaddr_in>.size)
+            memcpy(&sin, sa, copySize)
+
+            guard let ipStr = ipv4String(from: sin.sin_addr), isPrivateLANIP(ipStr) else {
+                continue
             }
-            func all() -> [NWEndpoint] {
-                lock.lock()
-                defer { lock.unlock() }
-                return endpoints
+
+            if name == "en0" {
+                results.insert((name, sin.sin_addr), at: 0)
+            } else {
+                results.append((name, sin.sin_addr))
             }
         }
-
-        let collector = Collector()
-        let browser = NWBrowser(for: .bonjour(type: type, domain: nil), using: .tcp)
-        browser.browseResultsChangedHandler = { results, _ in
-            for result in results {
-                collector.add(result.endpoint)
-            }
-        }
-        browser.start(queue: DispatchQueue(label: "com.samsungremote.mdns.\(type)"))
-
-        try? await Task.sleep(for: .seconds(timeoutSeconds))
-        browser.cancel()
-
-        let endpoints = collector.all()
-        guard !endpoints.isEmpty else { return [] }
-
-        var resolvedIPs: [String] = []
-        await withTaskGroup(of: String?.self) { group in
-            for endpoint in endpoints {
-                group.addTask {
-                    await resolveIPv4(for: endpoint)
-                }
-            }
-            for await ip in group {
-                if let ip {
-                    resolvedIPs.append(ip)
-                }
-            }
-        }
-        return resolvedIPs
+        return results
     }
 
-    private nonisolated static func resolveIPv4(for endpoint: NWEndpoint) async -> String? {
-        let params = NWParameters.tcp
-        params.requiredInterfaceType = .wifi
-        let connection = NWConnection(to: endpoint, using: params)
-
-        return await withTaskGroup(of: String?.self) { group in
-            group.addTask {
-                await withCheckedContinuation { continuation in
-                    final class ResumeOnce: @unchecked Sendable {
-                        private let lock = NSLock()
-                        private var didResume = false
-                        private let cont: CheckedContinuation<String?, Never>
-                        init(_ cont: CheckedContinuation<String?, Never>) { self.cont = cont }
-                        func resume(_ value: String?) {
-                            lock.lock()
-                            defer { lock.unlock() }
-                            guard !didResume else { return }
-                            didResume = true
-                            cont.resume(returning: value)
-                        }
-                    }
-
-                    let box = ResumeOnce(continuation)
-                    connection.stateUpdateHandler = { state in
-                        switch state {
-                        case .ready:
-                            if let remote = connection.currentPath?.remoteEndpoint,
-                               case .hostPort(let host, _) = remote {
-                                let rawHost = "\(host)"
-                                    .components(separatedBy: "%")
-                                    .first ?? "\(host)"
-                                if TVDevice.isValidIPv4(rawHost) {
-                                    connection.cancel()
-                                    box.resume(rawHost)
-                                    return
-                                }
-                            }
-                            connection.cancel()
-                            box.resume(nil)
-                        case .failed, .cancelled:
-                            box.resume(nil)
-                        default:
-                            break
-                        }
-                    }
-                    connection.start(queue: DispatchQueue(label: "com.samsungremote.resolve"))
-                }
-            }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(1.5))
-                connection.cancel()
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
+    private nonisolated static func localWiFiSubnetHostIPs() -> [String] {
+        let interfaces = localWiFiIPv4Addresses()
+        guard let primary = interfaces.first,
+              let localIP = ipv4String(from: primary.ip) else {
+            return []
         }
+
+        let octets = localIP.split(separator: ".")
+        guard octets.count == 4, let ownHost = Int(octets[3]) else { return [] }
+        let prefix = "\(octets[0]).\(octets[1]).\(octets[2])"
+
+        var hosts: [String] = []
+        hosts.reserveCapacity(253)
+        for last in 2...254 where last != ownHost {
+            hosts.append("\(prefix).\(last)")
+        }
+        if ownHost != 1 {
+            hosts.append("\(prefix).1")
+        }
+        return hosts
     }
 
-    // MARK: - SSDP Multicast (BSD UDP socket)
+    private nonisolated static func isPrivateLANIP(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        if parts[0] == 10 { return true }
+        if parts[0] == 192 && parts[1] == 168 { return true }
+        if parts[0] == 172 && (16...31).contains(parts[1]) { return true }
+        return false
+    }
 
-    private nonisolated static func performSSDPSearch(timeoutSeconds: Double) -> [SSDPCandidate] {
+    // MARK: - SSDP Multicast (BSD UDP socket across active LAN interfaces)
+
+    private nonisolated static func performSSDPSearch(timeoutSeconds: Double) -> [DiscoveryCandidate] {
         let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else { return [] }
         defer { Darwin.close(fd) }
@@ -751,41 +865,58 @@ actor TVDiscoveryService {
         }
 
         let searchTargets = [
+            "ssdp:all",
+            "upnp:rootdevice",
             "urn:samsung.com:device:RemoteControlReceiver:1",
             "urn:lge-com:service:webos-second-screen:1",
             "roku:ecp",
             "urn:schemas-sony-com:service:IRCC:1",
             "urn:schemas-sony-com:service:ScalarWebAPI:1",
-            "urn:dial-multiscreen-org:service:dial:1",
-            "upnp:rootdevice"
+            "urn:dial-multiscreen-org:service:dial:1"
         ]
 
-        for wave in 0..<2 {
-            for target in searchTargets {
-                let payload = [
-                    "M-SEARCH * HTTP/1.1",
-                    "HOST: 239.255.255.250:1900",
-                    "MAN: \"ssdp:discover\"",
-                    "MX: 2",
-                    "ST: \(target)",
-                    "USER-AGENT: iOS/TVRemote UPnP/1.1",
-                    "",
-                    ""
-                ].joined(separator: "\r\n")
+        var interfaceAddrs = localWiFiIPv4Addresses().map(\.ip)
+        if interfaceAddrs.isEmpty {
+            interfaceAddrs = [in_addr(s_addr: INADDR_ANY.bigEndian)]
+        }
 
-                if let data = payload.data(using: .utf8) {
-                    data.withUnsafeBytes { rawBuf in
-                        guard let base = rawBuf.baseAddress else { return }
-                        _ = withUnsafePointer(to: &multicastAddr) { ptr in
-                            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                                Darwin.sendto(
-                                    fd,
-                                    base,
-                                    rawBuf.count,
-                                    0,
-                                    sockPtr,
-                                    socklen_t(MemoryLayout<sockaddr_in>.size)
-                                )
+        for wave in 0..<2 {
+            for ifAddr in interfaceAddrs {
+                var mutableIfAddr = ifAddr
+                _ = Darwin.setsockopt(
+                    fd,
+                    IPPROTO_IP,
+                    IP_MULTICAST_IF,
+                    &mutableIfAddr,
+                    socklen_t(MemoryLayout<in_addr>.size)
+                )
+
+                for target in searchTargets {
+                    let payload = [
+                        "M-SEARCH * HTTP/1.1",
+                        "HOST: 239.255.255.250:1900",
+                        "MAN: \"ssdp:discover\"",
+                        "MX: 2",
+                        "ST: \(target)",
+                        "USER-AGENT: iOS/TVRemote UPnP/1.1",
+                        "",
+                        ""
+                    ].joined(separator: "\r\n")
+
+                    if let data = payload.data(using: .utf8) {
+                        data.withUnsafeBytes { rawBuf in
+                            guard let base = rawBuf.baseAddress else { return }
+                            _ = withUnsafePointer(to: &multicastAddr) { ptr in
+                                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                                    Darwin.sendto(
+                                        fd,
+                                        base,
+                                        rawBuf.count,
+                                        0,
+                                        sockPtr,
+                                        socklen_t(MemoryLayout<sockaddr_in>.size)
+                                    )
+                                }
                             }
                         }
                     }
@@ -796,7 +927,7 @@ actor TVDiscoveryService {
             }
         }
 
-        var candidates: [SSDPCandidate] = []
+        var candidates: [DiscoveryCandidate] = []
         var buffer = [UInt8](repeating: 0, count: 4096)
         let bufferCapacity = buffer.count
         let deadline = ContinuousClock.now + .seconds(timeoutSeconds)
@@ -832,11 +963,12 @@ actor TVDiscoveryService {
 
             guard let ip = resolvedIP else { continue }
             candidates.append(
-                SSDPCandidate(
+                DiscoveryCandidate(
                     ip: ip,
                     locationURL: location,
                     serverHeader: server,
-                    searchTarget: st
+                    searchTarget: st,
+                    openPorts: []
                 )
             )
         }
@@ -867,6 +999,122 @@ actor TVDiscoveryService {
             let ip = String(cString: base)
             return TVDevice.isValidIPv4(ip) ? ip : nil
         }
+    }
+}
+
+// MARK: - Swift 6 Queue-Confined Bonjour mDNS Scanner
+
+private final class BonjourTVScanner: @unchecked Sendable {
+    private static let serviceTypes = [
+        "_samsungmsf._tcp",
+        "_webostv._tcp",
+        "_googlecast._tcp",
+        "_androidtvremote2._tcp",
+        "_airplay._tcp"
+    ]
+
+    private let queue = DispatchQueue(label: "com.samsungremote.mdns.scanner", qos: .userInitiated)
+    private var browsers: [NWBrowser] = []
+    private var activeConnections: [UUID: NWConnection] = [:]
+    private var resolvedIPs = Set<String>()
+    private var seenEndpoints = Set<NWEndpoint>()
+    private var completion: (@Sendable ([String]) -> Void)?
+    private var didFinish = false
+
+    static func discoverIPs(timeoutSeconds: Double) async -> [String] {
+        await withCheckedContinuation { continuation in
+            let scanner = BonjourTVScanner()
+            scanner.start(timeoutSeconds: timeoutSeconds) { ips in
+                continuation.resume(returning: ips)
+            }
+        }
+    }
+
+    private func start(timeoutSeconds: Double, completion: @escaping @Sendable ([String]) -> Void) {
+        queue.async { [weak self] in
+            guard let self else {
+                completion([])
+                return
+            }
+            self.completion = completion
+
+            for serviceType in Self.serviceTypes {
+                let browser = NWBrowser(for: .bonjour(type: serviceType, domain: nil), using: .tcp)
+                browser.browseResultsChangedHandler = { [weak self] results, _ in
+                    self?.handleResults(results)
+                }
+                browser.start(queue: self.queue)
+                self.browsers.append(browser)
+            }
+
+            self.queue.asyncAfter(deadline: .now() + timeoutSeconds) { [weak self] in
+                self?.finish()
+            }
+        }
+    }
+
+    private func handleResults(_ results: Set<NWBrowser.Result>) {
+        guard !didFinish else { return }
+        for result in results {
+            let endpoint = result.endpoint
+            guard seenEndpoints.insert(endpoint).inserted else { continue }
+            resolveEndpoint(endpoint)
+        }
+    }
+
+    private func resolveEndpoint(_ endpoint: NWEndpoint) {
+        let connID = UUID()
+        let params = NWParameters.tcp
+        params.requiredInterfaceType = .wifi
+        let connection = NWConnection(to: endpoint, using: params)
+        activeConnections[connID] = connection
+
+        connection.stateUpdateHandler = { [weak self] state in
+            self?.handleConnectionState(connID: connID, state: state)
+        }
+        connection.start(queue: queue)
+    }
+
+    private func handleConnectionState(connID: UUID, state: NWConnection.State) {
+        guard let connection = activeConnections[connID] else { return }
+        switch state {
+        case .ready:
+            if let remote = connection.currentPath?.remoteEndpoint,
+               case .hostPort(let host, _) = remote {
+                let rawHost = "\(host)"
+                    .components(separatedBy: "%")
+                    .first ?? "\(host)"
+                if TVDevice.isValidIPv4(rawHost) {
+                    resolvedIPs.insert(rawHost)
+                }
+            }
+            connection.cancel()
+            activeConnections.removeValue(forKey: connID)
+        case .failed, .cancelled:
+            activeConnections.removeValue(forKey: connID)
+        default:
+            break
+        }
+    }
+
+    private func finish() {
+        guard !didFinish else { return }
+        didFinish = true
+
+        for browser in browsers {
+            browser.cancel()
+        }
+        browsers.removeAll()
+
+        for conn in activeConnections.values {
+            conn.cancel()
+        }
+        activeConnections.removeAll()
+
+        let ips = Array(resolvedIPs)
+        let callback = completion
+        completion = nil
+        callback?(ips)
     }
 }
 

@@ -89,6 +89,12 @@ final class RemoteViewModel {
         if let device = activeDevice {
             connect(to: device)
         }
+
+        // Automatically scan the Wi-Fi network for all Smart TVs on launch.
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(280))
+            await self?.performDiscovery(autoAddFound: true, autoConnectIfNeeded: true, silentIfEmpty: true)
+        }
     }
 
     // MARK: - Lifecycle (Preserve Live Connection Across App Switches)
@@ -97,6 +103,10 @@ final class RemoteViewModel {
         switch phase {
         case .active:
             endBackgroundGraceTask()
+            if savedDevices.isEmpty {
+                startDiscovery(silent: true, autoAddFound: true)
+                return
+            }
             guard let device = activeDevice else { return }
             Task {
                 switch device.brand {
@@ -691,22 +701,111 @@ final class RemoteViewModel {
 
     // MARK: - Discovery & Paired TV Management
 
-    func startDiscovery() {
+    func startDiscovery(silent: Bool = false, autoAddFound: Bool = true) {
         guard !isScanning else { return }
-        isScanning = true
-        discoveredDevices = []
         manualEntryError = nil
 
         Task {
-            let results = await discoveryService.discoverTVs(timeoutSeconds: 3.4)
-            discoveredDevices = results
-            isScanning = false
-            if results.isEmpty {
+            await performDiscovery(
+                autoAddFound: autoAddFound,
+                autoConnectIfNeeded: activeDevice == nil,
+                silentIfEmpty: silent
+            )
+        }
+    }
+
+    private func performDiscovery(
+        autoAddFound: Bool,
+        autoConnectIfNeeded: Bool,
+        silentIfEmpty: Bool
+    ) async {
+        guard !isScanning else { return }
+        isScanning = true
+        let hadSavedBefore = !savedDevices.isEmpty
+
+        let results = await discoveryService.discoverTVs(timeoutSeconds: 3.2)
+        discoveredDevices = results
+        isScanning = false
+
+        guard !results.isEmpty else {
+            if !silentIfEmpty {
                 showBanner("ТВ не найдены по Wi-Fi — добавьте IP вручную.", tone: .info, duration: 3.0)
-            } else {
-                successHapticTrigger &+= 1
+            }
+            return
+        }
+
+        var newlyAddedCount = 0
+        var activeDeviceIPChanged = false
+        var listChanged = false
+
+        if autoAddFound {
+            for found in results {
+                if let existingIndex = matchingSavedDeviceIndex(for: found) {
+                    var existing = savedDevices[existingIndex]
+                    let oldIP = existing.ipAddress
+                    existing.ipAddress = found.ipAddress
+                    existing.port = found.port ?? existing.port
+                    existing.name = found.name
+                    existing.modelName = found.modelName
+                    existing.tvUUID = found.tvUUID ?? existing.tvUUID
+                    existing.macAddress = found.macAddress ?? existing.macAddress
+                    existing.osVersion = found.osVersion ?? existing.osVersion
+                    existing.dialApplicationURL = found.dialApplicationURL ?? existing.dialApplicationURL
+
+                    if existing != savedDevices[existingIndex] {
+                        savedDevices[existingIndex] = existing
+                        listChanged = true
+                    }
+                    if existing.id == activeDeviceId && oldIP != found.ipAddress {
+                        activeDeviceIPChanged = true
+                    }
+                } else {
+                    savedDevices.append(found)
+                    newlyAddedCount += 1
+                    listChanged = true
+                }
             }
         }
+
+        if listChanged {
+            persistSavedDevices()
+        }
+
+        if autoConnectIfNeeded, !hadSavedBefore, let first = savedDevices.first {
+            successHapticTrigger &+= 1
+            connect(to: first)
+            if savedDevices.count > 1 {
+                showBanner("Найдено ТВ в сети: \(savedDevices.count) • Выбран «\(first.name)»", tone: .success, duration: 3.6)
+            } else {
+                showBanner("Найден телевизор «\(first.name)»", tone: .success, duration: 2.8)
+            }
+            return
+        }
+
+        if activeDeviceIPChanged, let updatedActive = activeDevice {
+            connect(to: updatedActive)
+        }
+
+        if newlyAddedCount > 0 {
+            successHapticTrigger &+= 1
+            showBanner("Автоматически найдено ТВ в сети: \(newlyAddedCount)", tone: .success, duration: 3.0)
+        } else if !silentIfEmpty {
+            successHapticTrigger &+= 1
+        }
+    }
+
+    private func matchingSavedDeviceIndex(for found: TVDevice) -> Int? {
+        if let foundUUID = found.tvUUID, !foundUUID.isEmpty,
+           let idx = savedDevices.firstIndex(where: { $0.tvUUID == foundUUID && $0.brand == found.brand }) {
+            return idx
+        }
+        if let foundMAC = found.macAddress, !foundMAC.isEmpty,
+           let idx = savedDevices.firstIndex(where: { $0.macAddress == foundMAC && $0.brand == found.brand }) {
+            return idx
+        }
+        return savedDevices.firstIndex(where: {
+            $0.ipAddress == found.ipAddress && $0.brand == found.brand
+        })
     }
 
     func addOrUpdateDeviceByIP(

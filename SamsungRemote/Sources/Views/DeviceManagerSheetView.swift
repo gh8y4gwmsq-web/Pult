@@ -62,8 +62,8 @@ struct DeviceManagerSheetView: View {
                 Text("Укажите Wi-Fi или Ethernet MAC-адрес телевизора из настроек сети ТВ.")
             }
             .onAppear {
-                if viewModel.savedDevices.isEmpty && !viewModel.isScanning {
-                    viewModel.startDiscovery()
+                if !viewModel.isScanning {
+                    viewModel.startDiscovery(silent: true, autoAddFound: true)
                 }
             }
         }
@@ -227,10 +227,15 @@ struct DeviceManagerSheetView: View {
     private var discoverySection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                sectionHeader("Поиск в Wi-Fi (Все бренды)", icon: "dot.radiowaves.left.and.right")
+                sectionHeader(
+                    viewModel.discoveredDevices.isEmpty
+                        ? "Все ТВ в сети Wi-Fi"
+                        : "В сети Wi-Fi (\(viewModel.discoveredDevices.count))",
+                    icon: "dot.radiowaves.left.and.right"
+                )
                 Spacer()
                 Button {
-                    viewModel.startDiscovery()
+                    viewModel.startDiscovery(silent: false, autoAddFound: true)
                 } label: {
                     HStack(spacing: 6) {
                         if viewModel.isScanning {
@@ -241,7 +246,7 @@ struct DeviceManagerSheetView: View {
                             Image(systemName: "arrow.clockwise")
                                 .font(.caption.weight(.bold))
                         }
-                        Text(viewModel.isScanning ? "Поиск…" : "Найти ТВ")
+                        Text(viewModel.isScanning ? "Поиск…" : "Обновить")
                             .font(.caption.weight(.semibold))
                     }
                     .foregroundStyle(.white)
@@ -264,7 +269,7 @@ struct DeviceManagerSheetView: View {
                     Text(
                         viewModel.isScanning
                             ? "Поиск Samsung, LG, Roku, Sony, Philips и Google TV…"
-                            : "Нажмите «Найти ТВ». Поддерживаются Samsung, LG webOS, Roku, Sony Bravia, Philips и DIAL."
+                            : "Нажмите «Обновить». Поддерживаются Samsung, LG webOS, Roku, Sony Bravia, Philips и DIAL."
                     )
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.58))

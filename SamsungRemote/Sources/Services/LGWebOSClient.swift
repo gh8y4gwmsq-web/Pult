@@ -1,5 +1,4 @@
 import Foundation
-import Network
 
 actor LGWebOSClient {
     private let onEvent: @Sendable (WebSocketClientEvent) -> Void
@@ -8,15 +7,13 @@ actor LGWebOSClient {
     private var savedClientKey: String?
     private var useSecurePort: Bool = true
 
-    private var session: URLSession?
-    private var socketTask: URLSessionWebSocketTask?
-    private var pointerSession: URLSession?
-    private var pointerTask: URLSessionWebSocketTask?
+    private var connection: SendableWebSocketConnection?
+    private var pointerConnection: SendableWebSocketConnection?
 
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
-    private var pathMonitor: NWPathMonitor?
+    private var pathObserver: WiFiPathObserver?
 
     private var connectionGeneration: UInt64 = 0
     private var reconnectAttempt: Int = 0
@@ -26,7 +23,7 @@ actor LGWebOSClient {
     private var lastActivityAt: ContinuousClock.Instant = .now
 
     private var nextRequestNumber: Int = 1
-    private var pendingRequests: [String: CheckedContinuation<[String: Any], Never>] = [:]
+    private var pendingRequests: [String: CheckedContinuation<Data?, Never>] = [:]
     private var muteToggleState: Bool = false
 
     init(onEvent: @escaping @Sendable (WebSocketClientEvent) -> Void) {
@@ -58,7 +55,7 @@ actor LGWebOSClient {
     func ensureConnected() async {
         guard activeDevice != nil, shouldAutoReconnect else { return }
 
-        if isRegistered, socketTask != nil {
+        if isRegistered, connection != nil {
             let alive = await sendPingWithTimeout(seconds: 1.6)
             if alive {
                 consecutivePingFailures = 0
@@ -74,7 +71,6 @@ actor LGWebOSClient {
     func sendKey(_ key: RemoteKey) async -> Bool {
         guard isRegistered else { return false }
 
-        // Volume, channel, media, and power work directly over SSAP even if pointer socket isn't ready.
         switch key {
         case .volumeUp:
             return await sendSSAPRequest(uri: "ssap://audio/volumeUp") != nil
@@ -82,7 +78,8 @@ actor LGWebOSClient {
             return await sendSSAPRequest(uri: "ssap://audio/volumeDown") != nil
         case .mute:
             muteToggleState.toggle()
-            return await sendSSAPRequest(uri: "ssap://audio/setMute", payload: ["mute": muteToggleState]) != nil
+            let payloadData = try? JSONSerialization.data(withJSONObject: ["mute": muteToggleState])
+            return await sendSSAPRequest(uri: "ssap://audio/setMute", payloadData: payloadData) != nil
         case .channelUp:
             return await sendSSAPRequest(uri: "ssap://tv/channelUp") != nil
         case .channelDown:
@@ -103,7 +100,6 @@ actor LGWebOSClient {
             break
         }
 
-        // Navigation & UI buttons use LG's Pointer Input Socket.
         let buttonName: String = switch key {
         case .up: "UP"
         case .down: "DOWN"
@@ -116,8 +112,7 @@ actor LGWebOSClient {
         case .exit: "EXIT"
         case .info: "INFO"
         case .guide: "GUIDE"
-        case .source: "LIST"
-        case .channelList: "LIST"
+        case .source, .channelList: "LIST"
         case .playBack: "PLAY"
         default: "ENTER"
         }
@@ -126,18 +121,19 @@ actor LGWebOSClient {
             return true
         }
 
-        // Fallback if pointer socket temporarily closed.
         if key == .home {
-            return await sendSSAPRequest(uri: "ssap://system.launcher/launch", payload: ["id": "com.webos.app.home"]) != nil
+            let payloadData = try? JSONSerialization.data(withJSONObject: ["id": "com.webos.app.home"])
+            return await sendSSAPRequest(uri: "ssap://system.launcher/launch", payloadData: payloadData) != nil
         }
         return false
     }
 
     func sendInputString(_ text: String, finishInput: Bool = false) async -> Bool {
         guard isRegistered else { return false }
+        let payloadData = try? JSONSerialization.data(withJSONObject: ["text": text, "replace": 0])
         let ok = await sendSSAPRequest(
             uri: "ssap://com.webos.service.ime/insertText",
-            payload: ["text": text, "replace": 0]
+            payloadData: payloadData
         ) != nil
         if ok && finishInput {
             try? await Task.sleep(for: .milliseconds(80))
@@ -153,7 +149,8 @@ actor LGWebOSClient {
 
     func requestInstalledApps() async {
         guard isRegistered else { return }
-        guard let response = await sendSSAPRequest(uri: "ssap://com.webos.applicationManager/listLaunchPoints", timeout: 4.0),
+        guard let responseData = await sendSSAPRequest(uri: "ssap://com.webos.applicationManager/listLaunchPoints", timeout: 4.0),
+              let response = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any],
               let payload = response["payload"] as? [String: Any],
               let launchPoints = payload["launchPoints"] as? [[String: Any]] else {
             return
@@ -175,11 +172,13 @@ actor LGWebOSClient {
 
     func launchApp(appId: String) async -> AppLaunchResult {
         guard isRegistered else { return .failed("LG TV не подключён") }
-        guard let response = await sendSSAPRequest(
+        let payloadData = try? JSONSerialization.data(withJSONObject: ["id": appId])
+        guard let responseData = await sendSSAPRequest(
             uri: "ssap://system.launcher/launch",
-            payload: ["id": appId],
+            payloadData: payloadData,
             timeout: 3.5
-        ) else {
+        ),
+        let response = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any] else {
             return .failed("Нет ответа от LG webOS")
         }
 
@@ -234,22 +233,12 @@ actor LGWebOSClient {
             }
         )
 
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 300
-        config.timeoutIntervalForResource = 0
-        config.waitsForConnectivity = false
-
-        let newSession = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        let task = newSession.webSocketTask(with: url)
-        task.maximumMessageSize = 4_194_304
-
-        self.session = newSession
-        self.socketTask = task
-
-        task.resume()
+        let conn = SendableWebSocketConnection(url: url, delegate: delegate, timeoutIntervalForRequest: 300)
+        self.connection = conn
+        conn.resume()
 
         receiveTask = Task { [weak self] in
-            await self?.runReceiveLoop(task: task, generation: generation)
+            await self?.runReceiveLoop(generation: generation, conn: conn)
         }
     }
 
@@ -259,12 +248,14 @@ actor LGWebOSClient {
         if savedClientKey == nil {
             emit(.statusChanged(.awaitingApproval))
         }
-        sendRegisterHandshake(generation: generation)
+        Task { [weak self] in
+            await self?.sendRegisterHandshake(generation: generation)
+        }
         startPingLoop(generation: generation)
     }
 
-    private func sendRegisterHandshake(generation: UInt64) {
-        guard generation == connectionGeneration, let task = socketTask else { return }
+    private func sendRegisterHandshake(generation: UInt64) async {
+        guard generation == connectionGeneration, let conn = connection else { return }
 
         let permissions = [
             "LAUNCH",
@@ -333,9 +324,7 @@ actor LGWebOSClient {
             return
         }
 
-        Task {
-            try? await task.send(.string(jsonText))
-        }
+        try? await conn.sendText(jsonText)
     }
 
     private func handleSocketClosed(generation: UInt64) {
@@ -345,7 +334,6 @@ actor LGWebOSClient {
         tearDownSocket(resetReconnect: false)
 
         if wasNeverRegistered && useSecurePort {
-            // Many LG webOS TVs only accept plain ws:// on port 3000.
             useSecurePort = false
             openSocket(isReconnect: false)
             return
@@ -354,24 +342,15 @@ actor LGWebOSClient {
         scheduleReconnectIfNeeded()
     }
 
-    private func runReceiveLoop(task: URLSessionWebSocketTask, generation: UInt64) async {
+    private func runReceiveLoop(generation: UInt64, conn: SendableWebSocketConnection) async {
         while !Task.isCancelled {
+            guard generation == connectionGeneration else { return }
             do {
-                let message = try await task.receive()
+                let rawData = try await conn.receiveData()
                 guard generation == connectionGeneration else { return }
                 lastActivityAt = .now
                 consecutivePingFailures = 0
-
-                let text: String
-                switch message {
-                case .string(let str):
-                    text = str
-                case .data(let data):
-                    text = String(decoding: data, as: UTF8.self)
-                @unknown default:
-                    continue
-                }
-                handleIncomingMessage(text, generation: generation)
+                handleIncomingData(rawData, generation: generation)
             } catch {
                 guard generation == connectionGeneration else { return }
                 let wasNeverRegistered = !isRegistered
@@ -390,9 +369,8 @@ actor LGWebOSClient {
         }
     }
 
-    private func handleIncomingMessage(_ text: String, generation: UInt64) {
+    private func handleIncomingData(_ data: Data, generation: UInt64) {
         guard generation == connectionGeneration,
-              let data = text.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return
         }
@@ -401,7 +379,7 @@ actor LGWebOSClient {
         let id = json["id"] as? String ?? ""
 
         if let continuation = pendingRequests.removeValue(forKey: id) {
-            continuation.resume(returning: json)
+            continuation.resume(returning: data)
         }
 
         switch type {
@@ -446,46 +424,40 @@ actor LGWebOSClient {
     private func connectPointerInputSocket() async {
         guard isRegistered,
               let device = activeDevice,
-              let response = await sendSSAPRequest(uri: "ssap://com.webos.service.networkinput/getPointerInputSocket", timeout: 3.0),
+              let responseData = await sendSSAPRequest(uri: "ssap://com.webos.service.networkinput/getPointerInputSocket", timeout: 3.0),
+              let response = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any],
               let payload = response["payload"] as? [String: Any],
               let socketPath = payload["socketPath"] as? String,
               let url = URL(string: socketPath) else {
             return
         }
 
-        pointerTask?.cancel(with: .normalClosure, reason: nil)
-        pointerSession?.invalidateAndCancel()
+        pointerConnection?.close()
 
         let delegate = LocalTVTLSSessionDelegate(allowedHost: device.ipAddress, allowedPorts: [3001])
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 300
-        config.timeoutIntervalForResource = 0
-
-        let pSession = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        let pTask = pSession.webSocketTask(with: url)
-        pTask.resume()
-
-        self.pointerSession = pSession
-        self.pointerTask = pTask
+        let pConn = SendableWebSocketConnection(url: url, delegate: delegate, timeoutIntervalForRequest: 300)
+        pConn.resume()
+        self.pointerConnection = pConn
     }
 
     private func sendPointerButton(_ buttonName: String) async -> Bool {
-        if pointerTask == nil {
+        if pointerConnection == nil {
             await connectPointerInputSocket()
         }
-        guard let pointerTask else { return false }
+        guard let pointerConnection else { return false }
 
         let command = "type:button\nname:\(buttonName)\n\n"
         do {
-            try await pointerTask.send(.string(command))
+            try await pointerConnection.sendText(command)
             lastActivityAt = .now
             return true
         } catch {
-            self.pointerTask = nil
+            self.pointerConnection?.close()
+            self.pointerConnection = nil
             await connectPointerInputSocket()
-            if let retryTask = self.pointerTask {
+            if let retryConn = self.pointerConnection {
                 do {
-                    try await retryTask.send(.string(command))
+                    try await retryConn.sendText(command)
                     return true
                 } catch {
                     return false
@@ -495,14 +467,14 @@ actor LGWebOSClient {
         }
     }
 
-    // MARK: - SSAP Request Helper
+    // MARK: - SSAP Request Helper (Swift 6 Sendable-clean)
 
     private func sendSSAPRequest(
         uri: String,
-        payload: [String: Any]? = nil,
+        payloadData: Data? = nil,
         timeout: Double = 2.8
-    ) async -> [String: Any]? {
-        guard let task = socketTask else { return nil }
+    ) async -> Data? {
+        guard connection != nil else { return nil }
 
         let reqId = "req_\(nextRequestNumber)"
         nextRequestNumber += 1
@@ -512,8 +484,9 @@ actor LGWebOSClient {
             "type": "request",
             "uri": uri
         ]
-        if let payload {
-            envelope["payload"] = payload
+        if let payloadData,
+           let payloadObj = try? JSONSerialization.jsonObject(with: payloadData) {
+            envelope["payload"] = payloadObj
         }
 
         guard let data = try? JSONSerialization.data(withJSONObject: envelope),
@@ -521,13 +494,10 @@ actor LGWebOSClient {
             return nil
         }
 
-        return await withTaskGroup(of: [String: Any]?.self) { group in
+        return await withTaskGroup(of: Data?.self) { group in
             group.addTask { [weak self] in
-                await withCheckedContinuation { continuation in
-                    Task {
-                        await self?.registerPendingRequest(id: reqId, continuation: continuation, task: task, text: jsonText)
-                    }
-                }
+                guard let self else { return nil }
+                return await self.awaitSSAPResponse(id: reqId, jsonText: jsonText)
             }
             group.addTask {
                 try? await Task.sleep(for: .seconds(timeout))
@@ -536,27 +506,42 @@ actor LGWebOSClient {
 
             let first = await group.next() ?? nil
             group.cancelAll()
-            pendingRequests.removeValue(forKey: reqId)?.resume(returning: [:])
+            clearPendingRequest(id: reqId)
             return first
         }
     }
 
-    private func registerPendingRequest(
-        id: String,
-        continuation: CheckedContinuation<[String: Any], Never>,
-        task: URLSessionWebSocketTask,
-        text: String
-    ) {
-        pendingRequests[id] = continuation
-        Task {
-            do {
-                try await task.send(.string(text))
-                lastActivityAt = .now
-            } catch {
-                if let cont = pendingRequests.removeValue(forKey: id) {
-                    cont.resume(returning: [:])
-                }
+    private func awaitSSAPResponse(id: String, jsonText: String) async -> Data? {
+        guard connection != nil else { return nil }
+
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Data?, Never>) in
+            pendingRequests[id] = continuation
+            Task { [weak self] in
+                await self?.sendRawTextForRequest(id: id, text: jsonText)
             }
+        }
+    }
+
+    private func sendRawTextForRequest(id: String, text: String) async {
+        guard let conn = connection else {
+            if let cont = pendingRequests.removeValue(forKey: id) {
+                cont.resume(returning: nil)
+            }
+            return
+        }
+        do {
+            try await conn.sendText(text)
+            lastActivityAt = .now
+        } catch {
+            if let cont = pendingRequests.removeValue(forKey: id) {
+                cont.resume(returning: nil)
+            }
+        }
+    }
+
+    private func clearPendingRequest(id: String) {
+        if let cont = pendingRequests.removeValue(forKey: id) {
+            cont.resume(returning: nil)
         }
     }
 
@@ -594,14 +579,10 @@ actor LGWebOSClient {
     }
 
     private func sendPingWithTimeout(seconds: Double) async -> Bool {
-        guard let task = socketTask else { return false }
+        guard let conn = connection else { return false }
         return await withTaskGroup(of: Bool.self) { group in
             group.addTask {
-                await withCheckedContinuation { continuation in
-                    task.sendPing { error in
-                        continuation.resume(returning: error == nil)
-                    }
-                }
+                await conn.sendPing()
             }
             group.addTask {
                 try? await Task.sleep(for: .seconds(seconds))
@@ -614,26 +595,22 @@ actor LGWebOSClient {
     }
 
     private func startPathMonitorIfNeeded() {
-        guard pathMonitor == nil else { return }
-        let monitor = NWPathMonitor(requiredInterfaceType: .wifi)
-        monitor.pathUpdateHandler = { [weak self] path in
-            let ok = path.status == .satisfied
+        guard pathObserver == nil else { return }
+        pathObserver = WiFiPathObserver(label: "com.samsungremote.lg.wifi") { [weak self] ok in
             Task {
                 await self?.handleWiFiUpdate(isSatisfied: ok)
             }
         }
-        monitor.start(queue: DispatchQueue(label: "com.samsungremote.lg.wifi", qos: .utility))
-        self.pathMonitor = monitor
     }
 
     private func stopPathMonitor() {
-        pathMonitor?.cancel()
-        pathMonitor = nil
+        pathObserver?.stop()
+        pathObserver = nil
     }
 
     private func handleWiFiUpdate(isSatisfied: Bool) {
         guard shouldAutoReconnect, activeDevice != nil else { return }
-        if isSatisfied && !isRegistered && socketTask == nil {
+        if isSatisfied && !isRegistered && connection == nil {
             reconnectTask?.cancel()
             reconnectAttempt = 0
             openSocket(isReconnect: false)
@@ -676,18 +653,14 @@ actor LGWebOSClient {
         let continuations = pendingRequests.values
         pendingRequests.removeAll()
         for cont in continuations {
-            cont.resume(returning: [:])
+            cont.resume(returning: nil)
         }
 
-        pointerTask?.cancel(with: .normalClosure, reason: nil)
-        pointerTask = nil
-        pointerSession?.invalidateAndCancel()
-        pointerSession = nil
+        pointerConnection?.close()
+        pointerConnection = nil
 
-        socketTask?.cancel(with: .normalClosure, reason: nil)
-        socketTask = nil
-        session?.invalidateAndCancel()
-        session = nil
+        connection?.close()
+        connection = nil
         isRegistered = false
     }
 

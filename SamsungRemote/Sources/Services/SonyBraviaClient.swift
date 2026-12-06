@@ -109,12 +109,13 @@ actor SonyBraviaClient {
 
     func requestInstalledApps() async {
         guard let device = activeDevice else { return }
-        guard let json = await postJSONRPC(
+        guard let data = await postJSONRPC(
             device: device,
             path: "/sony/appControl",
             method: "getApplicationList",
-            params: []
+            paramsData: Data("[]".utf8)
         ),
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
         let result = json["result"] as? [[[String: Any]]],
         let items = result.first else {
             return
@@ -136,17 +137,21 @@ actor SonyBraviaClient {
 
     func launchApp(uri: String) async -> AppLaunchResult {
         guard let device = activeDevice else { return .failed("Sony TV не выбран") }
-        let result = await postJSONRPC(
+        let paramsData = try? JSONSerialization.data(withJSONObject: [["uri": uri]])
+        guard let data = await postJSONRPC(
             device: device,
             path: "/sony/appControl",
             method: "setActiveApp",
-            params: [["uri": uri]]
-        )
+            paramsData: paramsData
+        ),
+        let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .failed("Нет ответа от Sony Bravia")
+        }
 
-        if result?["error"] != nil {
+        if result["error"] != nil {
             return .failed("Ошибка запуска Sony Bravia")
         }
-        return result != nil ? .confirmed : .failed("Нет ответа от Sony Bravia")
+        return .confirmed
     }
 
     // MARK: - Connection & Pairing
@@ -190,8 +195,8 @@ actor SonyBraviaClient {
     }
 
     private func performActRegisterProbeIfNeeded(device: TVDevice) async -> PairingResult {
-        // If user provided PSK or we can read appControl without auth, skip PIN prompt.
-        if let json = await postJSONRPC(device: device, path: "/sony/appControl", method: "getApplicationList", params: []),
+        if let data = await postJSONRPC(device: device, path: "/sony/appControl", method: "getApplicationList"),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            json["result"] != nil {
             return .authenticated
         }
@@ -261,19 +266,18 @@ actor SonyBraviaClient {
         let res = await postJSONRPC(
             device: device,
             path: "/sony/system",
-            method: "getSystemInformation",
-            params: []
+            method: "getSystemInformation"
         )
         return res != nil
     }
 
     private func loadIRCCCodes(_ device: TVDevice) async {
-        guard let json = await postJSONRPC(
+        guard let data = await postJSONRPC(
             device: device,
             path: "/sony/system",
-            method: "getRemoteControllerInfo",
-            params: []
+            method: "getRemoteControllerInfo"
         ),
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
         let result = json["result"] as? [Any],
         result.count > 1,
         let commands = result[1] as? [[String: Any]] else {
@@ -296,13 +300,14 @@ actor SonyBraviaClient {
         device: TVDevice,
         path: String,
         method: String,
-        params: [Any]
-    ) async -> [String: Any]? {
+        paramsData: Data? = nil
+    ) async -> Data? {
         guard let url = URL(string: "http://\(device.ipAddress)\(path)") else { return nil }
+        let paramsObj = paramsData.flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? []
         let payload: [String: Any] = [
             "method": method,
             "id": 1,
-            "params": params,
+            "params": paramsObj,
             "version": "1.0"
         ]
 
@@ -318,7 +323,7 @@ actor SonyBraviaClient {
             guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 return nil
             }
-            return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            return data
         } catch {
             return nil
         }

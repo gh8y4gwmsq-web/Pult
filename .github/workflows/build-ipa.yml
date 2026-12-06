@@ -59,7 +59,11 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             ONLY_ACTIVE_ARCH=NO \
-            clean build
+            clean build 2>&1 | tee xcodebuild.log || {
+              echo "=== XCODEBUILD ERRORS ==="
+              grep -E "(error:|fatal error:|BUILD FAILED)" xcodebuild.log | tail -n 80 || true
+              exit 65
+            }
 
       - name: Package SamsungRemote.ipa
         run: |
@@ -73,8 +77,6 @@ jobs:
           rm -rf build/ipa Payload SamsungRemote.ipa
           mkdir -p build/ipa/Payload
           cp -R "$APP_PATH" build/ipa/Payload/SamsungRemote.app
-
-          # Remove extraneous code signature stubs if present
           rm -rf build/ipa/Payload/SamsungRemote.app/_CodeSignature
 
           (cd build/ipa && zip -qry ../../SamsungRemote.ipa Payload)

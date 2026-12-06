@@ -1,5 +1,4 @@
 import Foundation
-import Network
 
 private struct RawInstalledAppItem: Decodable, Sendable {
     let appId: String?
@@ -101,12 +100,11 @@ actor SamsungWebSocketClient {
 
     private var activeDevice: TVDevice?
     private var savedToken: String?
-    private var session: URLSession?
-    private var socketTask: URLSessionWebSocketTask?
+    private var connection: SendableWebSocketConnection?
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
-    private var pathMonitor: NWPathMonitor?
+    private var pathObserver: WiFiPathObserver?
 
     private var connectionGeneration: UInt64 = 0
     private var reconnectAttempt: Int = 0
@@ -152,7 +150,7 @@ actor SamsungWebSocketClient {
     func ensureConnected() async {
         guard activeDevice != nil, shouldAutoReconnect else { return }
 
-        if isChannelConnected, socketTask != nil {
+        if isChannelConnected, connection != nil {
             let alive = await sendPingWithTimeout(seconds: 1.6)
             if alive {
                 consecutivePingFailures = 0
@@ -297,22 +295,12 @@ actor SamsungWebSocketClient {
             }
         )
 
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 300
-        config.timeoutIntervalForResource = 0
-        config.waitsForConnectivity = false
-
-        let newSession = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        let task = newSession.webSocketTask(with: url)
-        task.maximumMessageSize = 4_194_304
-
-        self.session = newSession
-        self.socketTask = task
-
-        task.resume()
+        let conn = SendableWebSocketConnection(url: url, delegate: delegate, timeoutIntervalForRequest: 300)
+        self.connection = conn
+        conn.resume()
 
         receiveTask = Task { [weak self] in
-            await self?.runReceiveLoop(task: task, generation: generation)
+            await self?.runReceiveLoop(generation: generation, conn: conn)
         }
     }
 
@@ -359,23 +347,15 @@ actor SamsungWebSocketClient {
         scheduleReconnectIfNeeded()
     }
 
-    private func runReceiveLoop(task: URLSessionWebSocketTask, generation: UInt64) async {
+    private func runReceiveLoop(generation: UInt64, conn: SendableWebSocketConnection) async {
         while !Task.isCancelled {
+            guard generation == connectionGeneration else { return }
             do {
-                let message = try await task.receive()
+                let data = try await conn.receiveData()
                 guard generation == connectionGeneration else { return }
                 lastActivityAt = .now
                 consecutivePingFailures = 0
-
-                switch message {
-                case .string(let text):
-                    handleIncomingText(text, generation: generation)
-                case .data(let data):
-                    let text = String(decoding: data, as: UTF8.self)
-                    handleIncomingText(text, generation: generation)
-                @unknown default:
-                    break
-                }
+                handleIncomingData(data, generation: generation)
             } catch {
                 guard generation == connectionGeneration else { return }
                 isChannelConnected = false
@@ -386,9 +366,8 @@ actor SamsungWebSocketClient {
         }
     }
 
-    private func handleIncomingText(_ text: String, generation: UInt64) {
+    private func handleIncomingData(_ data: Data, generation: UInt64) {
         guard generation == connectionGeneration,
-              let data = text.data(using: .utf8),
               let envelope = try? JSONDecoder().decode(IncomingSocketEnvelope.self, from: data),
               let event = envelope.event else {
             return
@@ -497,15 +476,11 @@ actor SamsungWebSocketClient {
     }
 
     private func sendPingWithTimeout(seconds: Double) async -> Bool {
-        guard let task = socketTask else { return false }
+        guard let conn = connection else { return false }
 
         return await withTaskGroup(of: Bool.self) { group in
             group.addTask {
-                await withCheckedContinuation { continuation in
-                    task.sendPing { error in
-                        continuation.resume(returning: error == nil)
-                    }
-                }
+                await conn.sendPing()
             }
             group.addTask {
                 try? await Task.sleep(for: .seconds(seconds))
@@ -519,26 +494,22 @@ actor SamsungWebSocketClient {
     }
 
     private func startPathMonitorIfNeeded() {
-        guard pathMonitor == nil else { return }
-        let monitor = NWPathMonitor(requiredInterfaceType: .wifi)
-        monitor.pathUpdateHandler = { [weak self] path in
-            let isSatisfied = path.status == .satisfied
+        guard pathObserver == nil else { return }
+        pathObserver = WiFiPathObserver(label: "com.samsungremote.wifi.monitor") { [weak self] isSatisfied in
             Task {
                 await self?.handleWiFiPathUpdate(isSatisfied: isSatisfied)
             }
         }
-        monitor.start(queue: DispatchQueue(label: "com.samsungremote.wifi.monitor", qos: .utility))
-        self.pathMonitor = monitor
     }
 
     private func stopPathMonitor() {
-        pathMonitor?.cancel()
-        pathMonitor = nil
+        pathObserver?.stop()
+        pathObserver = nil
     }
 
     private func handleWiFiPathUpdate(isSatisfied: Bool) {
         guard shouldAutoReconnect, activeDevice != nil else { return }
-        if isSatisfied && !isChannelConnected && socketTask == nil {
+        if isSatisfied && !isChannelConnected && connection == nil {
             reconnectTask?.cancel()
             reconnectAttempt = 0
             openSocket(isReconnect: false)
@@ -573,13 +544,13 @@ actor SamsungWebSocketClient {
     }
 
     private func sendJSON<T: Encodable & Sendable>(_ value: T) async -> Bool {
-        guard isChannelConnected, let task = socketTask else { return false }
+        guard isChannelConnected, let conn = connection else { return false }
         guard let data = try? JSONEncoder().encode(value),
               let jsonString = String(data: data, encoding: .utf8) else {
             return false
         }
         do {
-            try await task.send(.string(jsonString))
+            try await conn.sendText(jsonString)
             lastActivityAt = .now
             return true
         } catch {
@@ -599,10 +570,8 @@ actor SamsungWebSocketClient {
             reconnectTask?.cancel()
             reconnectTask = nil
         }
-        socketTask?.cancel(with: .normalClosure, reason: nil)
-        socketTask = nil
-        session?.invalidateAndCancel()
-        session = nil
+        connection?.close()
+        connection = nil
         isChannelConnected = false
     }
 
