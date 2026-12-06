@@ -56,6 +56,7 @@ final class RemoteViewModel {
     private let discoveryService = TVDiscoveryService()
     private var samsungClient: SamsungWebSocketClient?
     private var lgClient: LGWebOSClient?
+    private var yasinClient: YasinTVClient?
     private var rokuClient: RokuECPClient?
     private var sonyClient: SonyBraviaClient?
     private var philipsClient: PhilipsJointSpaceClient?
@@ -81,6 +82,7 @@ final class RemoteViewModel {
 
         self.samsungClient = SamsungWebSocketClient(onEvent: eventHandler)
         self.lgClient = LGWebOSClient(onEvent: eventHandler)
+        self.yasinClient = YasinTVClient(onEvent: eventHandler)
         self.rokuClient = RokuECPClient(onEvent: eventHandler)
         self.sonyClient = SonyBraviaClient(onEvent: eventHandler)
         self.philipsClient = PhilipsJointSpaceClient(onEvent: eventHandler)
@@ -114,6 +116,8 @@ final class RemoteViewModel {
                     await samsungClient?.ensureConnected()
                 case .lg:
                     await lgClient?.ensureConnected()
+                case .yasin:
+                    await yasinClient?.ensureConnected()
                 case .roku:
                     await rokuClient?.ensureConnected()
                 case .sony:
@@ -169,6 +173,8 @@ final class RemoteViewModel {
                 await samsungClient?.connect(to: device, token: token)
             case .lg:
                 await lgClient?.connect(to: device, clientKey: token)
+            case .yasin:
+                await yasinClient?.connect(to: device, storedToken: token)
             case .roku:
                 await rokuClient?.connect(to: device)
             case .sony:
@@ -184,6 +190,7 @@ final class RemoteViewModel {
     private func disconnectAllClientsSilently(except brand: TVBrand?) async {
         if brand != .samsung { await samsungClient?.disconnect(userInitiated: true) }
         if brand != .lg { await lgClient?.disconnect(userInitiated: true) }
+        if brand != .yasin { await yasinClient?.disconnect(userInitiated: true) }
         if brand != .roku { await rokuClient?.disconnect() }
         if brand != .sony { await sonyClient?.disconnect() }
         if brand != .philips { await philipsClient?.disconnect() }
@@ -319,6 +326,8 @@ final class RemoteViewModel {
             return await samsungClient?.sendKey(key) ?? false
         case .lg:
             return await lgClient?.sendKey(key) ?? false
+        case .yasin:
+            return await yasinClient?.sendKey(key) ?? false
         case .roku:
             return await rokuClient?.sendKey(key) ?? false
         case .sony:
@@ -348,6 +357,8 @@ final class RemoteViewModel {
                 ok = await samsungClient?.sendInputString(text, finishInput: shouldFinish) ?? false
             case .lg:
                 ok = await lgClient?.sendInputString(text, finishInput: shouldFinish) ?? false
+            case .yasin:
+                ok = await yasinClient?.sendInputString(text, finishInput: shouldFinish) ?? false
             case .roku:
                 ok = await rokuClient?.sendInputString(text, finishInput: shouldFinish) ?? false
             case .sony, .philips, .dial:
@@ -374,6 +385,8 @@ final class RemoteViewModel {
                 _ = await samsungClient?.sendInputString(text, finishInput: false)
             case .lg:
                 _ = await lgClient?.sendInputString(text, finishInput: false)
+            case .yasin:
+                _ = await yasinClient?.sendInputString(text, finishInput: false)
             case .roku:
                 break
             case .sony, .philips, .dial:
@@ -392,6 +405,8 @@ final class RemoteViewModel {
                 ok = await samsungClient?.sendInputEnd() ?? false
             case .lg:
                 ok = await lgClient?.sendInputEnd() ?? false
+            case .yasin:
+                ok = await yasinClient?.sendInputEnd() ?? false
             case .roku:
                 ok = await rokuClient?.sendInputEnd() ?? false
             default:
@@ -428,6 +443,8 @@ final class RemoteViewModel {
                 _ = await samsungClient?.sendInputString("", finishInput: false)
             case .lg:
                 _ = await lgClient?.sendInputString("", finishInput: false)
+            case .yasin:
+                _ = await yasinClient?.sendInputString("", finishInput: false)
             default:
                 break
             }
@@ -444,6 +461,8 @@ final class RemoteViewModel {
                 await samsungClient?.requestInstalledApps()
             case .lg:
                 await lgClient?.requestInstalledApps()
+            case .yasin:
+                await yasinClient?.requestInstalledApps()
             case .roku:
                 await rokuClient?.requestInstalledApps()
             case .sony:
@@ -493,6 +512,9 @@ final class RemoteViewModel {
                 launched = await launchSamsungPreset(app, matched: matched, device: device)
             case .lg:
                 launched = await launchLGPreset(app, matched: matched, device: device)
+            case .yasin:
+                let res = await yasinClient?.launchApp(app: app, matched: matched) ?? .failed(nil)
+                launched = isSuccessResult(res)
             case .roku:
                 launched = await launchRokuPreset(app, matched: matched, device: device)
             case .sony:
@@ -552,6 +574,10 @@ final class RemoteViewModel {
 
             case .lg:
                 let r = await lgClient?.launchApp(appId: installed.appId) ?? .failed(nil)
+                launched = isSuccessResult(r)
+
+            case .yasin:
+                let r = await yasinClient?.launchInstalledApp(installed) ?? .failed(nil)
                 launched = isSuccessResult(r)
 
             case .roku:
@@ -1048,6 +1074,10 @@ final class RemoteViewModel {
         errorHapticTrigger &+= 1
         if device.brand == .dial {
             showBanner("Режим DIAL: используйте кнопки запуска приложений внизу экрана.", tone: .info, duration: 2.8)
+            return
+        }
+        if device.brand == .yasin && connectionStatus == .connected {
+            showBanner("Yasin Cast: доступны громкость, медиа-кнопки и запуск приложений.", tone: .info, duration: 3.0)
             return
         }
         switch connectionStatus {

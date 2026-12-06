@@ -63,7 +63,7 @@ targets:
         UIUserInterfaceStyle: Dark
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
-        NSLocalNetworkUsageDescription: Приложение использует локальную сеть Wi-Fi для поиска и управления телевизорами (Samsung, LG, Roku, Sony, Philips и др.), запуска приложений и включения через Wake-on-LAN.
+        NSLocalNetworkUsageDescription: Приложение использует локальную сеть Wi-Fi для поиска и управления телевизорами (Samsung, LG, Yasin, Roku, Sony, Philips и др.), запуска приложений и включения через Wake-on-LAN.
         NSBonjourServices:
           - _samsungmsf._tcp
           - _webostv._tcp

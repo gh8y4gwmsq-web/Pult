@@ -5,12 +5,23 @@ struct AllAppsSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var query: String = ""
 
-    private var filteredApps: [InstalledTVApp] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return viewModel.installedTVApps }
+    private var trimmedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var filteredPresets: [TizenApp] {
+        guard !trimmedQuery.isEmpty else { return TizenApp.defaults }
+        return TizenApp.defaults.filter { preset in
+            preset.name.localizedCaseInsensitiveContains(trimmedQuery) ||
+            preset.matchKeywords.contains { $0.localizedCaseInsensitiveContains(trimmedQuery) }
+        }
+    }
+
+    private var filteredInstalledApps: [InstalledTVApp] {
+        guard !trimmedQuery.isEmpty else { return viewModel.installedTVApps }
         return viewModel.installedTVApps.filter {
-            $0.name.localizedCaseInsensitiveContains(trimmed) ||
-            $0.appId.localizedCaseInsensitiveContains(trimmed)
+            $0.name.localizedCaseInsensitiveContains(trimmedQuery) ||
+            $0.appId.localizedCaseInsensitiveContains(trimmedQuery)
         }
     }
 
@@ -22,16 +33,16 @@ struct AllAppsSheetView: View {
                 VStack(spacing: 12) {
                     searchBar
 
-                    if viewModel.installedTVApps.isEmpty {
-                        emptyState
-                    } else if filteredApps.isEmpty {
+                    if filteredPresets.isEmpty && filteredInstalledApps.isEmpty {
                         ContentUnavailableView.search(text: query)
                     } else {
                         ScrollView(.vertical, showsIndicators: false) {
-                            LazyVStack(spacing: 10) {
-                                ForEach(filteredApps) { app in
-                                    appRow(app)
+                            LazyVStack(alignment: .leading, spacing: 18) {
+                                if !filteredPresets.isEmpty {
+                                    presetsSection
                                 }
+
+                                installedSection
                             }
                             .padding(.horizontal, 18)
                             .padding(.bottom, 24)
@@ -76,7 +87,7 @@ struct AllAppsSheetView: View {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.white.opacity(0.45))
 
-            TextField("Поиск среди приложений ТВ…", text: $query)
+            TextField("MediaStation X, IPTV Portal, YouTube…", text: $query)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled(true)
                 .foregroundStyle(.white)
@@ -95,6 +106,115 @@ struct AllAppsSheetView: View {
         .padding(.vertical, 11)
         .liquidGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous), tint: Color.white.opacity(0.07))
         .padding(.horizontal, 18)
+    }
+
+    private var presetsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionTitle("Быстрый запуск")
+
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: 10),
+                    GridItem(.flexible(), spacing: 10)
+                ],
+                spacing: 10
+            ) {
+                ForEach(filteredPresets) { preset in
+                    presetTile(preset)
+                }
+            }
+        }
+    }
+
+    private var installedSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                sectionTitle("Установленные на ТВ")
+                Spacer()
+                if !viewModel.installedTVApps.isEmpty {
+                    Text("\(filteredInstalledApps.count)")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.45))
+                }
+            }
+
+            if viewModel.installedTVApps.isEmpty {
+                installedEmptyHint
+            } else {
+                LazyVStack(spacing: 10) {
+                    ForEach(filteredInstalledApps) { app in
+                        appRow(app)
+                    }
+                }
+            }
+        }
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 11, weight: .bold, design: .rounded))
+            .textCase(.uppercase)
+            .tracking(0.8)
+            .foregroundStyle(.white.opacity(0.5))
+            .padding(.leading, 4)
+    }
+
+    private func presetTile(_ preset: TizenApp) -> some View {
+        let isLaunching = viewModel.launchingAppID == preset.id
+
+        return Button {
+            viewModel.launchApp(preset)
+            dismiss()
+        } label: {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    preset.accentColor.opacity(0.45),
+                                    preset.accentColor.opacity(0.18)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 34, height: 34)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .strokeBorder(preset.accentColor.opacity(0.45), lineWidth: 0.7)
+                        }
+
+                    if isLaunching {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white)
+                    } else {
+                        Image(systemName: preset.systemImage)
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
+                }
+
+                Text(preset.name)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.95))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 52)
+        }
+        .buttonStyle(
+            LiquidGlassButtonStyle(
+                shape: RoundedRectangle(cornerRadius: 16, style: .continuous),
+                tint: preset.accentColor.opacity(0.11),
+                pressedTint: preset.accentColor.opacity(0.28)
+            )
+        )
+        .accessibilityLabel("Запустить \(preset.name)")
     }
 
     private func appRow(_ app: InstalledTVApp) -> some View {
@@ -151,30 +271,37 @@ struct AllAppsSheetView: View {
         .buttonStyle(LiquidGlassButtonStyle(shape: RoundedRectangle(cornerRadius: 18, style: .continuous)))
     }
 
-    private var emptyState: some View {
-        VStack(spacing: 12) {
+    private var installedEmptyHint: some View {
+        HStack(spacing: 12) {
             Image(systemName: "square.grid.2x2")
-                .font(.largeTitle)
+                .font(.title3)
                 .foregroundStyle(.white.opacity(0.45))
-            Text(
-                viewModel.connectionStatus.isOnline
-                    ? "Запрашиваем список приложений с телевизора…"
-                    : "Подключитесь к телевизору, чтобы загрузить установленные приложения."
-            )
-            .font(.subheadline)
-            .foregroundStyle(.white.opacity(0.6))
-            .multilineTextAlignment(.center)
-            .padding(.horizontal, 24)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(
+                    viewModel.connectionStatus.isOnline
+                        ? "Полный список программ с ТВ не получен"
+                        : "Подключитесь к ТВ для загрузки списка"
+                )
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.8))
+
+                Text("Кнопки «Быстрый запуск» выше работают сразу без загрузки списка.")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.52))
+            }
+
+            Spacer(minLength: 0)
 
             if viewModel.connectionStatus.isOnline {
-                Button("Запросить снова") {
+                Button("Обновить") {
                     viewModel.refreshInstalledApps()
                 }
-                .font(.subheadline.weight(.semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(GlassPalette.accentCyan)
-                .padding(.top, 4)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(14)
+        .liquidGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous), tint: Color.white.opacity(0.05), shadowRadius: 8)
     }
 }

@@ -283,7 +283,7 @@ struct RemoteRootView: View {
                     Text(viewModel.isScanning ? "Автопоиск телевизоров в Wi-Fi…" : "Подключите телевизор по Wi-Fi")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
-                    Text("Samsung, LG, Roku, Sony, Philips и Android/DIAL")
+                    Text("Samsung, LG, Yasin, Roku, Sony, Philips и DIAL")
                         .font(.caption2)
                         .foregroundStyle(.white.opacity(0.6))
                 }

@@ -3,6 +3,7 @@ import Foundation
 enum TVBrand: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
     case samsung
     case lg
+    case yasin
     case roku
     case sony
     case philips
@@ -14,6 +15,7 @@ enum TVBrand: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
         switch self {
         case .samsung: return "Samsung"
         case .lg: return "LG webOS"
+        case .yasin: return "Yasin"
         case .roku: return "Roku TV"
         case .sony: return "Sony Bravia"
         case .philips: return "Philips"
@@ -25,6 +27,7 @@ enum TVBrand: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
         switch self {
         case .samsung: return "Samsung"
         case .lg: return "LG"
+        case .yasin: return "Yasin"
         case .roku: return "Roku"
         case .sony: return "Sony"
         case .philips: return "Philips"
@@ -34,7 +37,7 @@ enum TVBrand: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
 
     var systemIcon: String {
         switch self {
-        case .samsung, .lg, .sony, .philips:
+        case .samsung, .lg, .yasin, .sony, .philips:
             return "tv"
         case .roku:
             return "tv.inset.filled"
@@ -54,7 +57,7 @@ enum TVBrand: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
 
     var supportsDirectKeyboard: Bool {
         switch self {
-        case .samsung, .lg, .roku:
+        case .samsung, .lg, .yasin, .roku:
             return true
         case .sony, .philips, .dial:
             return false

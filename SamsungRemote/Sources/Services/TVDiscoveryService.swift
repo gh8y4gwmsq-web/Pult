@@ -58,7 +58,7 @@ private struct SamsungRESTInfoResponse: Decodable, Sendable {
 
 actor TVDiscoveryService {
     private let session: URLSession
-    private static let tvProbePorts: [UInt16] = [8001, 3001, 3000, 8060, 8008, 1925, 1926, 80]
+    private static let tvProbePorts: [UInt16] = [8001, 3001, 3000, 8060, 8008, 8009, 6466, 1925, 1926, 80]
 
     init() {
         let config = URLSessionConfiguration.ephemeral
@@ -180,6 +180,8 @@ actor TVDiscoveryService {
                 if let dev = try? await fetchSamsungInfo(ipAddress: cleanIP) { return dev }
             case .lg:
                 if let dev = await probeLGWebOS(ipAddress: cleanIP, ssdpXML: nil, knownOpenPorts: []) { return dev }
+            case .yasin:
+                if let dev = await probeYasin(ipAddress: cleanIP) { return dev }
             case .roku:
                 if let dev = await probeRoku(ipAddress: cleanIP) { return dev }
             case .sony:
@@ -326,9 +328,15 @@ actor TVDiscoveryService {
             }
         }
 
-        // 6. Google Cast / Android TV / Universal DIAL (:8008 or SSDP Application-URL)
-        if openPorts.contains(8008) || locationXML?.applicationURL != nil || candidate.locationURL != nil {
-            if let dial = await probeGoogleCastOrDIAL(ipAddress: ip, locationURL: candidate.locationURL, ssdpXML: locationXML) {
+        // 6. Google Cast / Android TV / Yasin / Universal DIAL (:8008, :8009, :6466 or SSDP Application-URL)
+        if openPorts.contains(8008) || openPorts.contains(8009) || openPorts.contains(6466) ||
+            locationXML?.applicationURL != nil || candidate.locationURL != nil {
+            if let dial = await probeGoogleCastOrDIAL(
+                ipAddress: ip,
+                locationURL: candidate.locationURL,
+                ssdpXML: locationXML,
+                knownOpenPorts: openPorts
+            ) {
                 return dial
             }
         }
@@ -393,17 +401,18 @@ actor TVDiscoveryService {
             return nil
         }
 
-        let name = ssdpXML?.friendlyName ?? "LG webOS TV"
-        let model = ssdpXML?.modelName ?? "webOS Smart TV"
+        let isYasin = Self.isYasinFingerprint(ssdpXML?.friendlyName, ssdpXML?.manufacturer, ssdpXML?.modelName)
+        let name = ssdpXML?.friendlyName ?? (isYasin ? "Yasin webOS TV" : "LG webOS TV")
+        let model = ssdpXML?.modelName ?? (isYasin ? "Yasin Smart TV" : "webOS Smart TV")
 
         return TVDevice(
-            brand: .lg,
+            brand: isYasin ? .yasin : .lg,
             tvUUID: ssdpXML?.udn,
             name: name,
             modelName: model,
             ipAddress: ipAddress,
             port: port3001Open ? 3001 : 3000,
-            osVersion: "webOS",
+            osVersion: isYasin ? "Yasin webOS" : "webOS",
             dialApplicationURL: ssdpXML?.applicationURL
         )
     }
@@ -538,10 +547,53 @@ actor TVDiscoveryService {
         return nil
     }
 
+    private func probeYasin(ipAddress: String) async -> TVDevice? {
+        let probed = await Task.detached(priority: .userInitiated) {
+            Self.probeOpenPortsPOSIX(ip: ipAddress, ports: [8008, 8009, 6466, 3001, 3000, 8080], timeoutMs: 450)
+        }.value
+
+        if let eureka = await probeGoogleCastOrDIAL(
+            ipAddress: ipAddress,
+            locationURL: nil,
+            ssdpXML: nil,
+            knownOpenPorts: probed,
+            forceYasinBrand: true
+        ) {
+            return eureka
+        }
+
+        if probed.contains(3001) || probed.contains(3000) {
+            return TVDevice(
+                brand: .yasin,
+                name: "Yasin Smart TV",
+                modelName: "Yasin webOS",
+                ipAddress: ipAddress,
+                port: probed.contains(3001) ? 3001 : 3000,
+                osVersion: "Yasin webOS"
+            )
+        }
+
+        if probed.contains(8009) || probed.contains(6466) || probed.contains(8080) {
+            return TVDevice(
+                brand: .yasin,
+                name: "Yasin Android TV",
+                modelName: "Yasin Smart TV",
+                ipAddress: ipAddress,
+                port: probed.contains(8009) ? 8009 : (probed.contains(6466) ? 6466 : 8080),
+                osVersion: "Yasin Android TV",
+                dialApplicationURL: "http://\(ipAddress):8008/apps/"
+            )
+        }
+
+        return nil
+    }
+
     private func probeGoogleCastOrDIAL(
         ipAddress: String,
         locationURL: String?,
-        ssdpXML: UPnPDeviceXML? = nil
+        ssdpXML: UPnPDeviceXML? = nil,
+        knownOpenPorts: Set<UInt16> = [],
+        forceYasinBrand: Bool = false
     ) async -> TVDevice? {
         if let castURL = URL(string: "http://\(ipAddress):8008/setup/eureka_info") {
             var req = URLRequest(url: castURL)
@@ -550,56 +602,88 @@ actor TVDiscoveryService {
                let http = response as? HTTPURLResponse,
                (200..<300).contains(http.statusCode),
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                let name = (json["name"] as? String) ?? ssdpXML?.friendlyName ?? "Google TV / Android TV"
+                let rawName = json["name"] as? String
+                let rawMfg = json["manufacturer"] as? String
+                let rawModel = json["model_name"] as? String
+                let isYasin = forceYasinBrand || Self.isYasinFingerprint(
+                    rawName, rawMfg, rawModel,
+                    ssdpXML?.friendlyName, ssdpXML?.manufacturer, ssdpXML?.modelName
+                )
+                let name = rawName ?? ssdpXML?.friendlyName ?? (isYasin ? "Yasin Android TV" : "Google TV / Android TV")
                 let mac = TVDevice.normalizeMAC(json["mac_address"] as? String)
                 return TVDevice(
-                    brand: .dial,
+                    brand: isYasin ? .yasin : .dial,
                     tvUUID: ssdpXML?.udn,
                     name: name,
-                    modelName: "Google TV / DIAL",
+                    modelName: isYasin ? (rawModel ?? "Yasin Smart TV") : (rawModel ?? "Google TV / DIAL"),
                     ipAddress: ipAddress,
                     port: 8008,
                     macAddress: mac,
-                    osVersion: "Android TV / Cast",
+                    osVersion: isYasin ? "Yasin Android TV" : "Android TV / Cast",
                     dialApplicationURL: ssdpXML?.applicationURL ?? "http://\(ipAddress):8008/apps/"
                 )
             }
         }
 
+        let isYasinXML = forceYasinBrand || Self.isYasinFingerprint(
+            ssdpXML?.friendlyName, ssdpXML?.manufacturer, ssdpXML?.modelName
+        )
+
         if let ssdpXML, ssdpXML.applicationURL != nil {
             let manufacturer = ssdpXML.manufacturer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let fallbackName = manufacturer.isEmpty ? "Smart TV (DIAL)" : "\(manufacturer) TV"
+            let fallbackName = isYasinXML
+                ? "Yasin Smart TV"
+                : (manufacturer.isEmpty ? "Smart TV (DIAL)" : "\(manufacturer) TV")
             return TVDevice(
-                brand: .dial,
+                brand: isYasinXML ? .yasin : .dial,
                 tvUUID: ssdpXML.udn,
                 name: ssdpXML.friendlyName ?? fallbackName,
-                modelName: ssdpXML.modelName ?? "DIAL Smart TV",
+                modelName: ssdpXML.modelName ?? (isYasinXML ? "Yasin Smart TV" : "DIAL Smart TV"),
                 ipAddress: ipAddress,
                 macAddress: nil,
-                osVersion: "DIAL",
+                osVersion: isYasinXML ? "Yasin DIAL" : "DIAL",
                 dialApplicationURL: ssdpXML.applicationURL
             )
         }
 
         if locationURL != nil, let ssdpXML {
             let mfg = ssdpXML.manufacturer?.lowercased() ?? ""
-            if mfg.contains("hisense") || mfg.contains("tcl") || mfg.contains("panasonic") ||
+            if isYasinXML || mfg.contains("hisense") || mfg.contains("tcl") || mfg.contains("panasonic") ||
                 mfg.contains("vizio") || mfg.contains("sharp") || mfg.contains("xiaomi") ||
                 mfg.contains("google") || mfg.contains("toshiba") || mfg.contains("haier") {
                 return TVDevice(
-                    brand: .dial,
+                    brand: isYasinXML ? .yasin : .dial,
                     tvUUID: ssdpXML.udn,
                     name: ssdpXML.friendlyName ?? "\(ssdpXML.manufacturer ?? "Smart") TV",
                     modelName: ssdpXML.modelName ?? "Smart TV",
                     ipAddress: ipAddress,
                     macAddress: nil,
-                    osVersion: "UPnP / DIAL",
+                    osVersion: isYasinXML ? "Yasin Smart TV" : "UPnP / DIAL",
                     dialApplicationURL: ssdpXML.applicationURL
                 )
             }
         }
 
+        if knownOpenPorts.contains(6466) {
+            return TVDevice(
+                brand: forceYasinBrand ? .yasin : .dial,
+                name: forceYasinBrand ? "Yasin Android TV" : "Android TV",
+                modelName: forceYasinBrand ? "Yasin Smart TV" : "Android TV",
+                ipAddress: ipAddress,
+                port: 6466,
+                osVersion: "Android TV",
+                dialApplicationURL: "http://\(ipAddress):8008/apps/"
+            )
+        }
+
         return nil
+    }
+
+    private nonisolated static func isYasinFingerprint(_ values: String?...) -> Bool {
+        values.contains { value in
+            guard let value else { return false }
+            return value.localizedCaseInsensitiveContains("yasin")
+        }
     }
 
     // MARK: - UPnP XML + DIAL Header Fetch

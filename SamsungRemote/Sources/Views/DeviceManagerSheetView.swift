@@ -146,7 +146,8 @@ struct DeviceManagerSheetView: View {
 
                     HStack(spacing: 8) {
                         Text("MAC: \(device.macAddress ?? "не указан")")
-                        if device.brand == .samsung || device.brand == .lg || device.brand == .sony {
+                        if device.brand == .samsung || device.brand == .lg || device.brand == .sony ||
+                            (device.brand == .yasin && (hasToken || device.osVersion?.localizedCaseInsensitiveContains("webOS") == true)) {
                             Text("•")
                             Text(hasToken ? "Ключ сохранён" : "Нужно сопряжение")
                                 .foregroundStyle(hasToken ? GlassPalette.onlineGreen.opacity(0.85) : GlassPalette.warningAmber.opacity(0.9))
@@ -268,8 +269,8 @@ struct DeviceManagerSheetView: View {
                         .foregroundStyle(.white.opacity(0.5))
                     Text(
                         viewModel.isScanning
-                            ? "Поиск Samsung, LG, Roku, Sony, Philips и Google TV…"
-                            : "Нажмите «Обновить». Поддерживаются Samsung, LG webOS, Roku, Sony Bravia, Philips и DIAL."
+                            ? "Поиск Samsung, LG, Yasin, Roku, Sony, Philips и Google TV…"
+                            : "Нажмите «Обновить». Поддерживаются Samsung, LG webOS, Yasin, Roku, Sony Bravia, Philips и DIAL."
                     )
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.58))
