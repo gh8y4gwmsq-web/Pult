@@ -1076,6 +1076,7 @@ final class RemoteViewModel {
     func removeDevice(_ device: TVDevice) {
         let wasActive = activeDevice?.id == device.id
         KeychainStore.deleteToken(for: device)
+        KeychainStore.deleteToken(for: "androidtv_paired_\(device.ipAddress)")
         savedDevices.removeAll { $0.id == device.id }
         persistSavedDevices()
 

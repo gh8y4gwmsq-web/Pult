@@ -295,12 +295,15 @@ actor AndroidTVRemoteClient {
         }
     }
 
-    private func handlePairingSocketReady(generation gen: UInt64, serverModulus: Data?, serverExponent: Data?) {
-        guard gen == self.generation, isPairingMode, let transport else { return }
+    private func handlePairingSocketReady(generation gen: UInt64, serverModulus: Data?, serverExponent: Data?) async {
+        guard gen == self.generation, isPairingMode else { return }
         self.serverModulus = serverModulus
         self.serverExponent = serverExponent
 
-        let clientName = UIDevice.current.name.isEmpty ? "iPhone TV Remote" : UIDevice.current.name
+        let deviceName = await MainActor.run { UIDevice.current.name }
+        guard gen == self.generation, isPairingMode, let transport = self.transport else { return }
+
+        let clientName = deviceName.isEmpty ? "iPhone TV Remote" : deviceName
         let req = AndroidTVProtobuf.pairingRequestMessage(
             serviceName: "androidtvremote2",
             clientName: clientName
@@ -558,8 +561,8 @@ private final class AndroidTVTransport: @unchecked Sendable {
                     if let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
                        let leaf = chain.first,
                        let pubKey = SecCertificateCopyKey(leaf),
-                       let pubDER = SecKeyCopyExternalRepresentation(pubKey, nil) as Data?,
-                       let parsed = AndroidTVIdentityStore.parseRSAPublicKeyDER(pubDER) {
+                       let pubDERCF = SecKeyCopyExternalRepresentation(pubKey, nil),
+                       let parsed = AndroidTVIdentityStore.parseRSAPublicKeyDER(pubDERCF as Data) {
                         self?.capturedServerModulus = parsed.modulus
                         self?.capturedServerExponent = parsed.exponent
                     }
@@ -705,8 +708,11 @@ private enum AndroidTVIdentityStore {
         var keyError: Unmanaged<CFError>?
         guard let privateKey = SecKeyCreateRandomKey(keyParams as CFDictionary, &keyError),
               let publicKey = SecKeyCopyPublicKey(privateKey),
-              let pubDER = SecKeyCopyExternalRepresentation(publicKey, nil) as Data?,
-              let rsaComponents = parseRSAPublicKeyDER(pubDER),
+              let pubDERCF = SecKeyCopyExternalRepresentation(publicKey, nil) else {
+            return nil
+        }
+        let pubDER = pubDERCF as Data
+        guard let rsaComponents = parseRSAPublicKeyDER(pubDER),
               let certDER = buildSelfSignedX509Certificate(publicKeyPKCS1DER: pubDER, privateKey: privateKey),
               let certificate = SecCertificateCreateWithData(nil, certDER as CFData) else {
             return nil
@@ -742,16 +748,17 @@ private enum AndroidTVIdentityStore {
         ]
         var certItem: CFTypeRef?
         guard SecItemCopyMatching(certQuery as CFDictionary, &certItem) == errSecSuccess,
-              let certItem else {
+              let certRef = certItem,
+              CFGetTypeID(certRef) == SecCertificateGetTypeID() else {
             return nil
         }
-        let certificate = unsafeDowncast(certItem, to: SecCertificate.self)
+        let certificate = unsafeDowncast(certRef, to: SecCertificate.self)
         let certDER = SecCertificateCopyData(certificate) as Data
 
         guard let identity = findMatchingIdentity(for: certDER),
               let pubKey = SecCertificateCopyKey(certificate),
-              let pubDER = SecKeyCopyExternalRepresentation(pubKey, nil) as Data?,
-              let rsa = parseRSAPublicKeyDER(pubDER) else {
+              let pubDERCF = SecKeyCopyExternalRepresentation(pubKey, nil),
+              let rsa = parseRSAPublicKeyDER(pubDERCF as Data) else {
             return nil
         }
 
@@ -859,14 +866,15 @@ private enum AndroidTVIdentityStore {
         let tbs = derSequence(version + serial + algSha256RSA + rdnName + validity + rdnName + spki)
 
         var signErr: Unmanaged<CFError>?
-        guard let signature = SecKeyCreateSignature(
+        guard let signatureCF = SecKeyCreateSignature(
             privateKey,
             .rsaSignatureMessagePKCS1v15SHA256,
             tbs as CFData,
             &signErr
-        ) as Data? else {
+        ) else {
             return nil
         }
+        let signature = signatureCF as Data
 
         return derSequence(tbs + algSha256RSA + derBitString(signature))
     }
@@ -1194,9 +1202,6 @@ private enum AndroidTVKeyCode {
         case .source: return 178          // KEYCODE_TV_INPUT
         case .info: return 165            // KEYCODE_INFO
         case .guide: return 172           // KEYCODE_GUIDE
-        case .delete: return 67           // KEYCODE_DEL
-        case .space: return 62            // KEYCODE_SPACE
-        case .returnKey: return 66        // KEYCODE_ENTER
         }
     }
 }
