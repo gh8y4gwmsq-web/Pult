@@ -51,6 +51,18 @@ struct RemoteRootView: View {
         .sheet(isPresented: $viewModel.showAllAppsSheet) {
             AllAppsSheetView(viewModel: viewModel)
         }
+        .alert("PIN-код Sony Bravia", isPresented: $viewModel.showSonyPinPrompt) {
+            TextField("4-значный PIN с экрана ТВ", text: $viewModel.sonyPinInput)
+                .keyboardType(.numberPad)
+            Button("Подключить") {
+                viewModel.submitSonyPairingPIN(viewModel.sonyPinInput)
+            }
+            Button("Отмена", role: .cancel) {
+                viewModel.sonyPinInput = ""
+            }
+        } message: {
+            Text("Введите PIN-код, который отобразился на экране телевизора Sony.")
+        }
         .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.72), trigger: viewModel.softHapticTrigger)
         .sensoryFeedback(.impact(weight: .medium), trigger: viewModel.mediumHapticTrigger)
         .sensoryFeedback(.success, trigger: viewModel.successHapticTrigger)
@@ -180,12 +192,12 @@ struct RemoteRootView: View {
 
     private var statusSubtitle: String {
         guard let device = viewModel.activeDevice else {
-            return "UE55DU8000UXCE • Нажмите для поиска"
+            return "Smart TV • Нажмите для поиска"
         }
         if viewModel.connectionStatus == .connected {
-            return "\(device.modelName) • Онлайн"
+            return "\(device.brand.shortBadge) • \(device.modelName) • Онлайн"
         }
-        return "\(viewModel.connectionStatus.title) • \(device.ipAddress)"
+        return "\(device.brand.shortBadge) • \(viewModel.connectionStatus.title) • \(device.ipAddress)"
     }
 
     private var powerIconColor: Color {
@@ -239,7 +251,7 @@ struct RemoteRootView: View {
             ProgressView()
                 .controlSize(.mini)
                 .tint(GlassPalette.warningAmber)
-            Text("Нажмите «Разрешить» на экране Samsung TV для сохранения токена.")
+            Text("Нажмите «Разрешить» на экране телевизора для сохранения ключа.")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.white.opacity(0.92))
             Spacer(minLength: 0)
@@ -262,10 +274,10 @@ struct RemoteRootView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(GlassPalette.accentCyan)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Подключите Samsung DU8000")
+                    Text("Подключите телевизор по Wi-Fi")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
-                    Text("Автопоиск по Wi-Fi или ввод IP-адреса")
+                    Text("Samsung, LG, Roku, Sony, Philips или DIAL")
                         .font(.caption2)
                         .foregroundStyle(.white.opacity(0.6))
                 }

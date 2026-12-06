@@ -1,40 +1,146 @@
 import Foundation
 
+enum TVBrand: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case samsung
+    case lg
+    case roku
+    case sony
+    case philips
+    case dial
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .samsung: return "Samsung"
+        case .lg: return "LG webOS"
+        case .roku: return "Roku TV"
+        case .sony: return "Sony Bravia"
+        case .philips: return "Philips"
+        case .dial: return "Универсальный"
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .samsung: return "Samsung"
+        case .lg: return "LG"
+        case .roku: return "Roku"
+        case .sony: return "Sony"
+        case .philips: return "Philips"
+        case .dial: return "DIAL"
+        }
+    }
+
+    var systemIcon: String {
+        switch self {
+        case .samsung, .lg, .sony, .philips:
+            return "tv"
+        case .roku:
+            return "tv.inset.filled"
+        case .dial:
+            return "dot.radiowaves.left.and.right"
+        }
+    }
+
+    var supportsFullRemoteKeys: Bool {
+        switch self {
+        case .dial:
+            return false
+        default:
+            return true
+        }
+    }
+
+    var supportsDirectKeyboard: Bool {
+        switch self {
+        case .samsung, .lg, .roku:
+            return true
+        case .sony, .philips, .dial:
+            return false
+        }
+    }
+}
+
 struct TVDevice: Identifiable, Codable, Hashable, Sendable {
     let id: UUID
+    var brand: TVBrand
     var tvUUID: String?
     var name: String
     var modelName: String
     var ipAddress: String
+    var port: Int?
     var macAddress: String?
     var osVersion: String?
+    var dialApplicationURL: String?
+    var psk: String?
     var lastConnectedAt: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case brand
+        case tvUUID
+        case name
+        case modelName
+        case ipAddress
+        case port
+        case macAddress
+        case osVersion
+        case dialApplicationURL
+        case psk
+        case lastConnectedAt
+    }
 
     init(
         id: UUID = UUID(),
+        brand: TVBrand = .samsung,
         tvUUID: String? = nil,
         name: String,
-        modelName: String = "UE55DU8000UXCE",
+        modelName: String = "Smart TV",
         ipAddress: String,
+        port: Int? = nil,
         macAddress: String? = nil,
-        osVersion: String? = "Tizen",
+        osVersion: String? = nil,
+        dialApplicationURL: String? = nil,
+        psk: String? = nil,
         lastConnectedAt: Date? = nil
     ) {
         self.id = id
+        self.brand = brand
         self.tvUUID = tvUUID
         self.name = name
         self.modelName = modelName
         self.ipAddress = ipAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.port = port
         self.macAddress = Self.normalizeMAC(macAddress)
         self.osVersion = osVersion
+        self.dialApplicationURL = dialApplicationURL
+        self.psk = psk
         self.lastConnectedAt = lastConnectedAt
     }
 
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.brand = try container.decodeIfPresent(TVBrand.self, forKey: .brand) ?? .samsung
+        self.tvUUID = try container.decodeIfPresent(String.self, forKey: .tvUUID)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.modelName = try container.decodeIfPresent(String.self, forKey: .modelName) ?? "Smart TV"
+        self.ipAddress = try container.decode(String.self, forKey: .ipAddress)
+        self.port = try container.decodeIfPresent(Int.self, forKey: .port)
+        self.macAddress = Self.normalizeMAC(try container.decodeIfPresent(String.self, forKey: .macAddress))
+        self.osVersion = try container.decodeIfPresent(String.self, forKey: .osVersion)
+        self.dialApplicationURL = try container.decodeIfPresent(String.self, forKey: .dialApplicationURL)
+        self.psk = try container.decodeIfPresent(String.self, forKey: .psk)
+        self.lastConnectedAt = try container.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
+    }
+
     var displaySubtitle: String {
-        if !modelName.isEmpty {
-            return "\(modelName) • \(ipAddress)"
+        let cleanModel = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanModel.isEmpty {
+            return "\(brand.shortBadge) • \(cleanModel) • \(ipAddress)"
         }
-        return ipAddress
+        return "\(brand.shortBadge) • \(ipAddress)"
     }
 
     var hasValidMAC: Bool {

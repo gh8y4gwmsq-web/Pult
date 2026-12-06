@@ -332,11 +332,15 @@ struct KeyboardSheetView: View {
     }
 
     private var helperNote: some View {
-        Text("Перед отправкой текста откройте поле поиска или экранную клавиатуру на Samsung TV. Для приложений с нестандартной клавиатурой (например, YouTube) используйте режим «Клавиши».")
-            .font(.caption2)
-            .foregroundStyle(.white.opacity(0.45))
-            .multilineTextAlignment(.center)
-            .padding(.horizontal, 8)
-            .padding(.top, 2)
+        Text(
+            viewModel.activeDevice?.brand.supportsDirectKeyboard == false
+                ? "Для этого типа ТВ используйте режим «Клавиши» (стрелки, OK и Назад) для ввода на экранной клавиатуре."
+                : "Перед отправкой текста откройте поле поиска или экранную клавиатуру на телевизоре. Для приложений со своей клавиатурой используйте режим «Клавиши»."
+        )
+        .font(.caption2)
+        .foregroundStyle(.white.opacity(0.45))
+        .multilineTextAlignment(.center)
+        .padding(.horizontal, 8)
+        .padding(.top, 2)
     }
 }

@@ -36,6 +36,8 @@ final class RemoteViewModel {
     var showKeyboardSheet: Bool = false
     var showDeviceSheet: Bool = false
     var showAllAppsSheet: Bool = false
+    var showSonyPinPrompt: Bool = false
+    var sonyPinInput: String = ""
     var keyboardMode: KeyboardInputMode = .direct
     var keyboardText: String = ""
     var autoFinishDirectInput: Bool = true
@@ -52,7 +54,13 @@ final class RemoteViewModel {
     // MARK: - Services
 
     private let discoveryService = TVDiscoveryService()
-    private var webSocketClient: SamsungWebSocketClient?
+    private var samsungClient: SamsungWebSocketClient?
+    private var lgClient: LGWebOSClient?
+    private var rokuClient: RokuECPClient?
+    private var sonyClient: SonyBraviaClient?
+    private var philipsClient: PhilipsJointSpaceClient?
+    private var dialClient: DIALClient?
+
     private var bannerDismissTask: Task<Void, Never>?
     private var wakeConnectTask: Task<Void, Never>?
     private var backgroundTaskIdentifier: UIBackgroundTaskIdentifier = .invalid
@@ -64,11 +72,19 @@ final class RemoteViewModel {
 
     init() {
         loadPersistedState()
-        self.webSocketClient = SamsungWebSocketClient { [weak self] event in
+
+        let eventHandler: @Sendable (WebSocketClientEvent) -> Void = { [weak self] event in
             Task { @MainActor [weak self] in
                 self?.handleSocketEvent(event)
             }
         }
+
+        self.samsungClient = SamsungWebSocketClient(onEvent: eventHandler)
+        self.lgClient = LGWebOSClient(onEvent: eventHandler)
+        self.rokuClient = RokuECPClient(onEvent: eventHandler)
+        self.sonyClient = SonyBraviaClient(onEvent: eventHandler)
+        self.philipsClient = PhilipsJointSpaceClient(onEvent: eventHandler)
+        self.dialClient = DIALClient(onEvent: eventHandler)
 
         if let device = activeDevice {
             connect(to: device)
@@ -81,14 +97,25 @@ final class RemoteViewModel {
         switch phase {
         case .active:
             endBackgroundGraceTask()
-            guard activeDevice != nil else { return }
+            guard let device = activeDevice else { return }
             Task {
-                await webSocketClient?.ensureConnected()
+                switch device.brand {
+                case .samsung:
+                    await samsungClient?.ensureConnected()
+                case .lg:
+                    await lgClient?.ensureConnected()
+                case .roku:
+                    await rokuClient?.ensureConnected()
+                case .sony:
+                    await sonyClient?.ensureConnected()
+                case .philips:
+                    await philipsClient?.ensureConnected()
+                case .dial:
+                    await dialClient?.ensureConnected()
+                }
             }
 
         case .background:
-            // Request brief background grace window so short app switches, Control Center,
-            // and Lock Screen peeks do NOT drop the live WebSocket session.
             beginBackgroundGraceTask()
 
         case .inactive:
@@ -101,7 +128,7 @@ final class RemoteViewModel {
 
     private func beginBackgroundGraceTask() {
         guard backgroundTaskIdentifier == .invalid else { return }
-        backgroundTaskIdentifier = UIApplication.shared.beginBackgroundTask(withName: "KeepSamsungTVSocket") { [weak self] in
+        backgroundTaskIdentifier = UIApplication.shared.beginBackgroundTask(withName: "KeepSmartTVSocket") { [weak self] in
             Task { @MainActor [weak self] in
                 self?.endBackgroundGraceTask()
             }
@@ -123,9 +150,34 @@ final class RemoteViewModel {
         persistActiveDeviceID()
 
         let token = KeychainStore.loadToken(for: device)
+
         Task {
-            await webSocketClient?.connect(to: device, token: token)
+            await disconnectAllClientsSilently(except: device.brand)
+
+            switch device.brand {
+            case .samsung:
+                await samsungClient?.connect(to: device, token: token)
+            case .lg:
+                await lgClient?.connect(to: device, clientKey: token)
+            case .roku:
+                await rokuClient?.connect(to: device)
+            case .sony:
+                await sonyClient?.connect(to: device, storedAuthCookie: token)
+            case .philips:
+                await philipsClient?.connect(to: device)
+            case .dial:
+                await dialClient?.connect(to: device)
+            }
         }
+    }
+
+    private func disconnectAllClientsSilently(except brand: TVBrand?) async {
+        if brand != .samsung { await samsungClient?.disconnect(userInitiated: true) }
+        if brand != .lg { await lgClient?.disconnect(userInitiated: true) }
+        if brand != .roku { await rokuClient?.disconnect() }
+        if brand != .sony { await sonyClient?.disconnect() }
+        if brand != .philips { await philipsClient?.disconnect() }
+        if brand != .dial { await dialClient?.disconnect() }
     }
 
     func reconnectActiveDevice() {
@@ -141,7 +193,7 @@ final class RemoteViewModel {
         wakeConnectTask?.cancel()
         installedTVApps = []
         Task {
-            await webSocketClient?.disconnect(userInitiated: true)
+            await disconnectAllClientsSilently(except: nil)
         }
     }
 
@@ -150,6 +202,20 @@ final class RemoteViewModel {
         showBanner("Токен сброшен. При подключении подтвердите запрос на экране ТВ.", tone: .info)
         if activeDevice?.id == device.id {
             connect(to: device)
+        }
+    }
+
+    func submitSonyPairingPIN(_ pin: String) {
+        sonyPinInput = ""
+        showSonyPinPrompt = false
+        Task {
+            let ok = await sonyClient?.submitPairingPIN(pin) ?? false
+            if ok {
+                successHapticTrigger &+= 1
+                showBanner("Sony Bravia сопряжён", tone: .success)
+            } else {
+                errorHapticTrigger &+= 1
+            }
         }
     }
 
@@ -171,17 +237,17 @@ final class RemoteViewModel {
     }
 
     func sendPowerKeyDirectly() {
-        guard activeDevice != nil else {
+        guard let device = activeDevice else {
             showDeviceSheet = true
             return
         }
         Task {
-            let sent = await webSocketClient?.sendKey(.power) ?? false
+            let sent = await dispatchKey(.power, for: device)
             if sent {
                 showBanner("Команда питания отправлена", tone: .info)
             } else {
                 errorHapticTrigger &+= 1
-                showBanner("Нет активного WebSocket-соединения", tone: .warning)
+                showBanner("Нет активного подключения к \(device.name)", tone: .warning)
             }
         }
     }
@@ -202,13 +268,11 @@ final class RemoteViewModel {
                     tvIPAddress: target.ipAddress
                 )
                 successHapticTrigger &+= 1
-                showBanner("Magic Packet отправлен на \(target.macAddress ?? "ТВ")", tone: .success)
+                showBanner("Magic Packet отправлен на \(target.macAddress ?? target.name)", tone: .success)
 
-                // Wait for Tizen Wi-Fi stack & port 8002 to come online, then connect.
                 try? await Task.sleep(for: .seconds(2.2))
                 guard !Task.isCancelled else { return }
-                let token = KeychainStore.loadToken(for: target)
-                await webSocketClient?.connect(to: target, token: token)
+                connect(to: target)
             } catch {
                 errorHapticTrigger &+= 1
                 connectionStatus = .disconnected
@@ -220,7 +284,7 @@ final class RemoteViewModel {
     // MARK: - Remote Commands
 
     func sendKey(_ key: RemoteKey, strongHaptic: Bool = false) {
-        guard activeDevice != nil else {
+        guard let device = activeDevice else {
             showDeviceSheet = true
             return
         }
@@ -232,17 +296,34 @@ final class RemoteViewModel {
         }
 
         Task {
-            let ok = await webSocketClient?.sendKey(key) ?? false
+            let ok = await dispatchKey(key, for: device)
             if !ok {
-                handleOfflineCommandAttempt()
+                handleOfflineCommandAttempt(for: device)
             }
+        }
+    }
+
+    private func dispatchKey(_ key: RemoteKey, for device: TVDevice) async -> Bool {
+        switch device.brand {
+        case .samsung:
+            return await samsungClient?.sendKey(key) ?? false
+        case .lg:
+            return await lgClient?.sendKey(key) ?? false
+        case .roku:
+            return await rokuClient?.sendKey(key) ?? false
+        case .sony:
+            return await sonyClient?.sendKey(key) ?? false
+        case .philips:
+            return await philipsClient?.sendKey(key) ?? false
+        case .dial:
+            return false
         }
     }
 
     // MARK: - Keyboard Commands
 
     func sendDirectText(_ text: String, finishInput: Bool? = nil) {
-        guard activeDevice != nil else {
+        guard let device = activeDevice else {
             showDeviceSheet = true
             return
         }
@@ -251,29 +332,63 @@ final class RemoteViewModel {
         mediumHapticTrigger &+= 1
 
         Task {
-            let ok = await webSocketClient?.sendInputString(text, finishInput: shouldFinish) ?? false
+            let ok: Bool
+            switch device.brand {
+            case .samsung:
+                ok = await samsungClient?.sendInputString(text, finishInput: shouldFinish) ?? false
+            case .lg:
+                ok = await lgClient?.sendInputString(text, finishInput: shouldFinish) ?? false
+            case .roku:
+                ok = await rokuClient?.sendInputString(text, finishInput: shouldFinish) ?? false
+            case .sony, .philips, .dial:
+                ok = false
+            }
+
             if ok {
                 successHapticTrigger &+= 1
                 showBanner(shouldFinish ? "Текст отправлен на ТВ" : "Поле ввода обновлено", tone: .success, duration: 1.8)
+            } else if !device.brand.supportsDirectKeyboard {
+                errorHapticTrigger &+= 1
+                showBanner("Прямой ввод текста не поддерживается этим протоколом — используйте навигацию.", tone: .warning, duration: 3.0)
             } else {
-                handleOfflineCommandAttempt()
+                handleOfflineCommandAttempt(for: device)
             }
         }
     }
 
     func syncLiveText(_ text: String) {
-        guard connectionStatus == .connected else { return }
+        guard connectionStatus == .connected, let device = activeDevice else { return }
         Task {
-            _ = await webSocketClient?.sendInputString(text, finishInput: false)
+            switch device.brand {
+            case .samsung:
+                _ = await samsungClient?.sendInputString(text, finishInput: false)
+            case .lg:
+                _ = await lgClient?.sendInputString(text, finishInput: false)
+            case .roku:
+                break
+            case .sony, .philips, .dial:
+                break
+            }
         }
     }
 
     func sendInputEnd() {
+        guard let device = activeDevice else { return }
         mediumHapticTrigger &+= 1
         Task {
-            let ok = await webSocketClient?.sendInputEnd() ?? false
+            let ok: Bool
+            switch device.brand {
+            case .samsung:
+                ok = await samsungClient?.sendInputEnd() ?? false
+            case .lg:
+                ok = await lgClient?.sendInputEnd() ?? false
+            case .roku:
+                ok = await rokuClient?.sendInputEnd() ?? false
+            default:
+                ok = await dispatchKey(.enter, for: device)
+            }
             if !ok {
-                handleOfflineCommandAttempt()
+                handleOfflineCommandAttempt(for: device)
             }
         }
     }
@@ -296,25 +411,44 @@ final class RemoteViewModel {
     func clearKeyboardField() {
         keyboardText = ""
         softHapticTrigger &+= 1
-        if connectionStatus == .connected {
-            Task {
-                _ = await webSocketClient?.sendInputString("", finishInput: false)
+        guard connectionStatus == .connected, let device = activeDevice else { return }
+        Task {
+            switch device.brand {
+            case .samsung:
+                _ = await samsungClient?.sendInputString("", finishInput: false)
+            case .lg:
+                _ = await lgClient?.sendInputString("", finishInput: false)
+            default:
+                break
             }
         }
     }
 
-    // MARK: - Tizen Apps (Dynamic TV Matching + Multi-Strategy Launch)
+    // MARK: - Multi-Brand App Launching
 
     func refreshInstalledApps() {
-        guard connectionStatus == .connected else { return }
+        guard connectionStatus == .connected, let device = activeDevice else { return }
         Task {
-            await webSocketClient?.requestInstalledApps()
+            switch device.brand {
+            case .samsung:
+                await samsungClient?.requestInstalledApps()
+            case .lg:
+                await lgClient?.requestInstalledApps()
+            case .roku:
+                await rokuClient?.requestInstalledApps()
+            case .sony:
+                await sonyClient?.requestInstalledApps()
+            case .philips:
+                await philipsClient?.requestInstalledApps()
+            case .dial:
+                break
+            }
         }
     }
 
-    func matchedInstalledApp(for preset: TizenApp) -> InstalledTVApp? {
+    func matchedInstalledApp(for preset: TizenApp, brand: TVBrand) -> InstalledTVApp? {
         guard !installedTVApps.isEmpty else { return nil }
-        let candidateIDs = [preset.appId] + preset.fallbackAppIds
+        let candidateIDs = preset.candidateAppIDs(for: brand)
 
         if let byExactID = installedTVApps.first(where: { candidateIDs.contains($0.appId) }) {
             return byExactID
@@ -334,29 +468,7 @@ final class RemoteViewModel {
         mediumHapticTrigger &+= 1
         launchingAppID = app.id
 
-        let matched = matchedInstalledApp(for: app)
-        var candidatePairs: [(appId: String, type: TizenApp.LaunchType)] = []
-
-        if let matched {
-            candidatePairs.append((matched.appId, matched.launchType))
-            let opposite: TizenApp.LaunchType = matched.launchType == .deepLink ? .native : .deepLink
-            candidatePairs.append((matched.appId, opposite))
-        }
-
-        candidatePairs.append((app.appId, app.launchType))
-        let alternatePrimary: TizenApp.LaunchType = app.launchType == .deepLink ? .native : .deepLink
-        candidatePairs.append((app.appId, alternatePrimary))
-
-        for fallbackId in app.fallbackAppIds {
-            candidatePairs.append((fallbackId, app.launchType))
-            candidatePairs.append((fallbackId, alternatePrimary))
-        }
-
-        // Deduplicate while preserving order.
-        var seen = Set<String>()
-        let uniqueCandidates = candidatePairs.filter { pair in
-            seen.insert("\(pair.appId)|\(pair.type.rawValue)").inserted
-        }
+        let matched = matchedInstalledApp(for: app, brand: device.brand)
 
         Task {
             defer {
@@ -365,10 +477,22 @@ final class RemoteViewModel {
                 }
             }
 
-            let launched = await executeLaunchCandidates(
-                candidates: uniqueCandidates,
-                deviceIP: device.ipAddress
-            )
+            let launched: Bool
+            switch device.brand {
+            case .samsung:
+                launched = await launchSamsungPreset(app, matched: matched, device: device)
+            case .lg:
+                launched = await launchLGPreset(app, matched: matched, device: device)
+            case .roku:
+                launched = await launchRokuPreset(app, matched: matched, device: device)
+            case .sony:
+                launched = await launchSonyPreset(app, matched: matched, device: device)
+            case .philips:
+                launched = await launchPhilipsPreset(app, matched: matched, device: device)
+            case .dial:
+                let res = await dialClient?.launchApp(dialAppNames: app.dialAppNames, for: device) ?? .failed(nil)
+                launched = isSuccessResult(res)
+            }
 
             if launched {
                 successHapticTrigger &+= 1
@@ -388,12 +512,6 @@ final class RemoteViewModel {
         mediumHapticTrigger &+= 1
         launchingAppID = installed.id
 
-        let opposite: TizenApp.LaunchType = installed.launchType == .deepLink ? .native : .deepLink
-        let candidates: [(appId: String, type: TizenApp.LaunchType)] = [
-            (installed.appId, installed.launchType),
-            (installed.appId, opposite)
-        ]
-
         Task {
             defer {
                 if launchingAppID == installed.id {
@@ -401,10 +519,51 @@ final class RemoteViewModel {
                 }
             }
 
-            let launched = await executeLaunchCandidates(
-                candidates: candidates,
-                deviceIP: device.ipAddress
-            )
+            let launched: Bool
+            switch device.brand {
+            case .samsung:
+                var ok = false
+                if connectionStatus == .connected, let client = samsungClient {
+                    let opposite: TizenApp.LaunchType = installed.launchType == .deepLink ? .native : .deepLink
+                    let r1 = await client.launchApp(appId: installed.appId, launchType: installed.launchType)
+                    if case .confirmed = r1 {
+                        ok = true
+                    } else if case .sentNoAck = r1 {
+                        ok = await discoveryService.launchAppViaREST(ipAddress: device.ipAddress, appId: installed.appId) || true
+                    } else {
+                        let r2 = await client.launchApp(appId: installed.appId, launchType: opposite)
+                        ok = isSuccessResult(r2)
+                    }
+                }
+                if !ok {
+                    ok = await discoveryService.launchAppViaREST(ipAddress: device.ipAddress, appId: installed.appId)
+                }
+                launched = ok
+
+            case .lg:
+                let r = await lgClient?.launchApp(appId: installed.appId) ?? .failed(nil)
+                launched = isSuccessResult(r)
+
+            case .roku:
+                let r = await rokuClient?.launchApp(appId: installed.appId) ?? .failed(nil)
+                launched = isSuccessResult(r)
+
+            case .sony:
+                let r = await sonyClient?.launchApp(uri: installed.appId) ?? .failed(nil)
+                launched = isSuccessResult(r)
+
+            case .philips:
+                if let payload = installed.extraPayload {
+                    let r = await philipsClient?.launchApp(intentPayloadJSON: payload) ?? .failed(nil)
+                    launched = isSuccessResult(r)
+                } else {
+                    launched = false
+                }
+
+            case .dial:
+                let r = await dialClient?.launchApp(dialAppNames: [installed.appId, installed.name], for: device) ?? .failed(nil)
+                launched = isSuccessResult(r)
+            }
 
             if launched {
                 successHapticTrigger &+= 1
@@ -416,31 +575,118 @@ final class RemoteViewModel {
         }
     }
 
-    private func executeLaunchCandidates(
-        candidates: [(appId: String, type: TizenApp.LaunchType)],
-        deviceIP: String
-    ) async -> Bool {
-        if connectionStatus == .connected, let client = webSocketClient {
-            for candidate in candidates {
-                let result = await client.launchApp(appId: candidate.appId, launchType: candidate.type)
-                switch result {
-                case .confirmed, .sentNoAck:
+    // MARK: - Brand-Specific Preset Launchers
+
+    private func launchSamsungPreset(_ app: TizenApp, matched: InstalledTVApp?, device: TVDevice) async -> Bool {
+        if let matched {
+            if connectionStatus == .connected, let client = samsungClient {
+                let res = await client.launchApp(appId: matched.appId, launchType: matched.launchType)
+                switch res {
+                case .confirmed:
+                    return true
+                case .sentNoAck:
+                    // Also trigger REST if supported, but exact matched ID via WS is authoritative.
+                    _ = await discoveryService.launchAppViaREST(ipAddress: device.ipAddress, appId: matched.appId)
                     return true
                 case .failed:
-                    continue
+                    let alt: TizenApp.LaunchType = matched.launchType == .deepLink ? .native : .deepLink
+                    let res2 = await client.launchApp(appId: matched.appId, launchType: alt)
+                    if isSuccessResult(res2) { return true }
                 }
             }
-        }
-
-        // REST fallback (HTTPS 8002 + HTTP 8001) using unique appIds.
-        var seenIDs = Set<String>()
-        for candidate in candidates where seenIDs.insert(candidate.appId).inserted {
-            if await discoveryService.launchAppViaREST(ipAddress: deviceIP, appId: candidate.appId) {
+            if await discoveryService.launchAppViaREST(ipAddress: device.ipAddress, appId: matched.appId) {
                 return true
             }
         }
 
-        return false
+        // Probe or try candidate app IDs via REST and WebSocket when exact match isn't cached.
+        let candidateIDs = app.candidateAppIDs(for: .samsung)
+
+        for cid in candidateIDs {
+            if await discoveryService.launchAppViaREST(ipAddress: device.ipAddress, appId: cid) {
+                return true
+            }
+        }
+
+        if connectionStatus == .connected, let client = samsungClient {
+            // Check which candidate ID exists on the TV via port 8001 GET probe before blind WS launch.
+            for cid in candidateIDs {
+                if await discoveryService.isSamsungAppInstalled(ipAddress: device.ipAddress, appId: cid) {
+                    let res = await client.launchApp(appId: cid, launchType: app.launchType)
+                    if isSuccessResult(res) { return true }
+                }
+            }
+
+            for cid in candidateIDs {
+                let res = await client.launchApp(appId: cid, launchType: app.launchType)
+                if case .confirmed = res { return true }
+                if case .sentNoAck = res { return true }
+                let alt: TizenApp.LaunchType = app.launchType == .deepLink ? .native : .deepLink
+                let resAlt = await client.launchApp(appId: cid, launchType: alt)
+                if case .confirmed = resAlt { return true }
+            }
+        }
+
+        // Final fallback via universal DIAL
+        let dialRes = await dialClient?.launchApp(dialAppNames: app.dialAppNames, for: device) ?? .failed(nil)
+        return isSuccessResult(dialRes)
+    }
+
+    private func launchLGPreset(_ app: TizenApp, matched: InstalledTVApp?, device: TVDevice) async -> Bool {
+        if let matched, let client = lgClient {
+            let r = await client.launchApp(appId: matched.appId)
+            if isSuccessResult(r) { return true }
+        }
+        if let client = lgClient {
+            for cid in app.lgAppIds {
+                let r = await client.launchApp(appId: cid)
+                if isSuccessResult(r) { return true }
+            }
+        }
+        let dialRes = await dialClient?.launchApp(dialAppNames: app.dialAppNames, for: device) ?? .failed(nil)
+        return isSuccessResult(dialRes)
+    }
+
+    private func launchRokuPreset(_ app: TizenApp, matched: InstalledTVApp?, device: TVDevice) async -> Bool {
+        if let matched, let client = rokuClient {
+            let r = await client.launchApp(appId: matched.appId)
+            if isSuccessResult(r) { return true }
+        }
+        if let client = rokuClient {
+            for cid in app.rokuAppIds {
+                let r = await client.launchApp(appId: cid)
+                if isSuccessResult(r) { return true }
+            }
+        }
+        let dialRes = await dialClient?.launchApp(dialAppNames: app.dialAppNames, for: device) ?? .failed(nil)
+        return isSuccessResult(dialRes)
+    }
+
+    private func launchSonyPreset(_ app: TizenApp, matched: InstalledTVApp?, device: TVDevice) async -> Bool {
+        if let matched, let client = sonyClient {
+            let r = await client.launchApp(uri: matched.appId)
+            if isSuccessResult(r) { return true }
+        }
+        let dialRes = await dialClient?.launchApp(dialAppNames: app.dialAppNames, for: device) ?? .failed(nil)
+        return isSuccessResult(dialRes)
+    }
+
+    private func launchPhilipsPreset(_ app: TizenApp, matched: InstalledTVApp?, device: TVDevice) async -> Bool {
+        if let matched, let payload = matched.extraPayload, let client = philipsClient {
+            let r = await client.launchApp(intentPayloadJSON: payload)
+            if isSuccessResult(r) { return true }
+        }
+        let dialRes = await dialClient?.launchApp(dialAppNames: app.dialAppNames, for: device) ?? .failed(nil)
+        return isSuccessResult(dialRes)
+    }
+
+    private func isSuccessResult(_ result: AppLaunchResult) -> Bool {
+        switch result {
+        case .confirmed, .sentNoAck:
+            return true
+        case .failed:
+            return false
+        }
     }
 
     // MARK: - Discovery & Paired TV Management
@@ -452,18 +698,24 @@ final class RemoteViewModel {
         manualEntryError = nil
 
         Task {
-            let results = await discoveryService.discoverTVs(timeoutSeconds: 3.2)
+            let results = await discoveryService.discoverTVs(timeoutSeconds: 3.4)
             discoveredDevices = results
             isScanning = false
             if results.isEmpty {
-                showBanner("ТВ не найдены по SSDP — введите IP вручную.", tone: .info, duration: 3.0)
+                showBanner("ТВ не найдены по Wi-Fi — добавьте IP вручную.", tone: .info, duration: 3.0)
             } else {
                 successHapticTrigger &+= 1
             }
         }
     }
 
-    func addOrUpdateDeviceByIP(ipAddress: String, fallbackName: String = "", fallbackMAC: String = "") async -> Bool {
+    func addOrUpdateDeviceByIP(
+        ipAddress: String,
+        preferredBrand: TVBrand? = nil,
+        fallbackName: String = "",
+        fallbackMAC: String = "",
+        sonyPSK: String = ""
+    ) async -> Bool {
         let trimmedIP = ipAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         manualEntryError = nil
 
@@ -477,13 +729,20 @@ final class RemoteViewModel {
         defer { isFetchingManualDevice = false }
 
         do {
-            let fetched = try await discoveryService.fetchDeviceInfo(ipAddress: trimmedIP)
-            var merged = fetched
+            let cleanPSK = sonyPSK.trimmingCharacters(in: .whitespacesAndNewlines)
+            var merged = try await discoveryService.fetchDeviceInfo(
+                ipAddress: trimmedIP,
+                preferredBrand: preferredBrand,
+                psk: cleanPSK.isEmpty ? nil : cleanPSK
+            )
             if merged.macAddress == nil, let manualMAC = TVDevice.normalizeMAC(fallbackMAC) {
                 merged.macAddress = manualMAC
             }
             if !fallbackName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 merged.name = fallbackName.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if !cleanPSK.isEmpty {
+                merged.psk = cleanPSK
             }
             saveAndSelectDevice(merged)
             successHapticTrigger &+= 1
@@ -495,7 +754,14 @@ final class RemoteViewModel {
         }
     }
 
-    func saveOfflineDeviceManually(ipAddress: String, name: String, model: String, macAddress: String) -> Bool {
+    func saveOfflineDeviceManually(
+        ipAddress: String,
+        brand: TVBrand,
+        name: String,
+        model: String,
+        macAddress: String,
+        sonyPSK: String = ""
+    ) -> Bool {
         let trimmedIP = ipAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         manualEntryError = nil
 
@@ -515,12 +781,15 @@ final class RemoteViewModel {
 
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPSK = sonyPSK.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let device = TVDevice(
-            name: cleanName.isEmpty ? "Samsung DU8000" : cleanName,
-            modelName: cleanModel.isEmpty ? "UE55DU8000UXCE" : cleanModel,
+            brand: brand,
+            name: cleanName.isEmpty ? "\(brand.displayName) TV" : cleanName,
+            modelName: cleanModel.isEmpty ? brand.displayName : cleanModel,
             ipAddress: trimmedIP,
-            macAddress: normalizedMAC
+            macAddress: normalizedMAC,
+            psk: cleanPSK.isEmpty ? nil : cleanPSK
         )
         saveAndSelectDevice(device)
         successHapticTrigger &+= 1
@@ -530,15 +799,20 @@ final class RemoteViewModel {
     func saveAndSelectDevice(_ device: TVDevice) {
         let resolved: TVDevice
         if let existingIndex = savedDevices.firstIndex(where: {
-            ($0.tvUUID != nil && $0.tvUUID == device.tvUUID) || $0.ipAddress == device.ipAddress
+            ($0.tvUUID != nil && $0.tvUUID == device.tvUUID && $0.brand == device.brand) ||
+            ($0.ipAddress == device.ipAddress && $0.brand == device.brand)
         }) {
             var existing = savedDevices[existingIndex]
+            existing.brand = device.brand
             existing.ipAddress = device.ipAddress
             existing.name = device.name
             existing.modelName = device.modelName
+            existing.port = device.port ?? existing.port
             existing.tvUUID = device.tvUUID ?? existing.tvUUID
             existing.macAddress = device.macAddress ?? existing.macAddress
             existing.osVersion = device.osVersion ?? existing.osVersion
+            existing.dialApplicationURL = device.dialApplicationURL ?? existing.dialApplicationURL
+            existing.psk = device.psk ?? existing.psk
             savedDevices[existingIndex] = existing
             resolved = existing
         } else {
@@ -551,16 +825,22 @@ final class RemoteViewModel {
     }
 
     func refreshMetadata(for device: TVDevice) async {
-        guard let fetched = try? await discoveryService.fetchDeviceInfo(ipAddress: device.ipAddress) else {
-            showBanner("Не удалось обновить данные с \(device.ipAddress):8001", tone: .warning)
+        guard let fetched = try? await discoveryService.fetchDeviceInfo(
+            ipAddress: device.ipAddress,
+            preferredBrand: device.brand,
+            psk: device.psk
+        ) else {
+            showBanner("Не удалось обновить данные с \(device.ipAddress)", tone: .warning)
             return
         }
         guard let index = savedDevices.firstIndex(where: { $0.id == device.id }) else { return }
         savedDevices[index].name = fetched.name
         savedDevices[index].modelName = fetched.modelName
+        savedDevices[index].port = fetched.port ?? savedDevices[index].port
         savedDevices[index].tvUUID = fetched.tvUUID ?? savedDevices[index].tvUUID
         savedDevices[index].macAddress = fetched.macAddress ?? savedDevices[index].macAddress
         savedDevices[index].osVersion = fetched.osVersion ?? savedDevices[index].osVersion
+        savedDevices[index].dialApplicationURL = fetched.dialApplicationURL ?? savedDevices[index].dialApplicationURL
         persistSavedDevices()
         showBanner("Данные обновлены (MAC: \(savedDevices[index].macAddress ?? "—"))", tone: .success)
     }
@@ -616,7 +896,7 @@ final class RemoteViewModel {
             } else if newStatus == .unauthorized {
                 errorHapticTrigger &+= 1
                 showBanner(
-                    "Доступ запрещён на ТВ. Откройте Настройки → Общие → Диспетчер внешних устройств → Список устройств.",
+                    "Доступ отклонён на ТВ. Разрешите подключение в настройках телевизора.",
                     tone: .error,
                     duration: 5.5
                 )
@@ -626,10 +906,13 @@ final class RemoteViewModel {
             if let device = activeDevice {
                 KeychainStore.saveToken(token, for: device)
             }
-            showBanner("ТВ сопряжён, токен сохранён в Keychain", tone: .success, duration: 2.5)
+            showBanner("ТВ сопряжён, ключ сохранён в Keychain", tone: .success, duration: 2.5)
 
         case .installedAppsLoaded(let apps):
             installedTVApps = apps
+
+        case .pinPairingRequired:
+            showSonyPinPrompt = true
 
         case .messageError(let text):
             errorHapticTrigger &+= 1
@@ -647,21 +930,30 @@ final class RemoteViewModel {
     private func autoEnrichActiveDeviceIfNeeded() {
         guard let device = activeDevice, device.macAddress == nil else { return }
         Task {
-            guard let fetched = try? await discoveryService.fetchDeviceInfo(ipAddress: device.ipAddress),
+            guard let fetched = try? await discoveryService.fetchDeviceInfo(
+                ipAddress: device.ipAddress,
+                preferredBrand: device.brand,
+                psk: device.psk
+            ),
                   let index = savedDevices.firstIndex(where: { $0.id == device.id }) else { return }
             savedDevices[index].macAddress = fetched.macAddress ?? savedDevices[index].macAddress
             savedDevices[index].modelName = fetched.modelName
             savedDevices[index].tvUUID = fetched.tvUUID ?? savedDevices[index].tvUUID
             savedDevices[index].osVersion = fetched.osVersion ?? savedDevices[index].osVersion
+            savedDevices[index].dialApplicationURL = fetched.dialApplicationURL ?? savedDevices[index].dialApplicationURL
             persistSavedDevices()
         }
     }
 
-    private func handleOfflineCommandAttempt() {
+    private func handleOfflineCommandAttempt(for device: TVDevice) {
         errorHapticTrigger &+= 1
+        if device.brand == .dial {
+            showBanner("Режим DIAL: используйте кнопки запуска приложений внизу экрана.", tone: .info, duration: 2.8)
+            return
+        }
         switch connectionStatus {
         case .awaitingApproval:
-            showBanner("Нажмите «Разрешить» на экране телевизора", tone: .warning, duration: 2.5)
+            showBanner("Подтвердите подключение на экране телевизора", tone: .warning, duration: 2.5)
         case .wakingUp:
             showBanner("Телевизор ещё включается…", tone: .info, duration: 2.0)
         default:

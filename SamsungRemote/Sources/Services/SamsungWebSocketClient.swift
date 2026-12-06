@@ -1,73 +1,6 @@
 import Foundation
 import Network
 
-enum WebSocketClientEvent: Sendable {
-    case statusChanged(ConnectionStatus)
-    case tokenReceived(deviceID: UUID, token: String)
-    case installedAppsLoaded([InstalledTVApp])
-    case messageError(String)
-}
-
-enum AppLaunchResult: Sendable {
-    case confirmed
-    case sentNoAck
-    case failed(String?)
-}
-
-/// Accepts Samsung Tizen TV's self-signed TLS certificate strictly on the configured local TV host and port 8002.
-private final class LocalTVTLSSessionDelegate: NSObject, URLSessionDelegate, URLSessionWebSocketDelegate, Sendable {
-    private let allowedHost: String
-    private let allowedPort: Int
-    private let onOpen: @Sendable () -> Void
-    private let onClose: @Sendable (URLSessionWebSocketTask.CloseCode, String?) -> Void
-
-    init(
-        allowedHost: String,
-        allowedPort: Int = 8002,
-        onOpen: @escaping @Sendable () -> Void,
-        onClose: @escaping @Sendable (URLSessionWebSocketTask.CloseCode, String?) -> Void
-    ) {
-        self.allowedHost = allowedHost
-        self.allowedPort = allowedPort
-        self.onOpen = onOpen
-        self.onClose = onClose
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        didReceive challenge: URLAuthenticationChallenge,
-        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-    ) {
-        let space = challenge.protectionSpace
-        if space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-           space.host == allowedHost,
-           space.port == allowedPort,
-           let serverTrust = space.serverTrust {
-            completionHandler(.useCredential, URLCredential(trust: serverTrust))
-            return
-        }
-        completionHandler(.performDefaultHandling, nil)
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        webSocketTask: URLSessionWebSocketTask,
-        didOpenWithProtocol protocol: String?
-    ) {
-        onOpen()
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        webSocketTask: URLSessionWebSocketTask,
-        didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
-        reason: Data?
-    ) {
-        let text = reason.flatMap { String(data: $0, encoding: .utf8) }
-        onClose(closeCode, text)
-    }
-}
-
 private struct RawInstalledAppItem: Decodable, Sendable {
     let appId: String?
     let name: String?
@@ -217,7 +150,7 @@ actor SamsungWebSocketClient {
     /// Called when the app returns to foreground. Probes the live socket with a fast ping
     /// instead of tearing down an already healthy connection.
     func ensureConnected() async {
-        guard let device = activeDevice, shouldAutoReconnect else { return }
+        guard activeDevice != nil, shouldAutoReconnect else { return }
 
         if isChannelConnected, socketTask != nil {
             let alive = await sendPingWithTimeout(seconds: 1.6)
@@ -228,10 +161,8 @@ actor SamsungWebSocketClient {
             }
         }
 
-        // Socket died while suspended in background: immediately reconnect with zero backoff.
         reconnectAttempt = 0
         openSocket(isReconnect: false)
-        _ = device
     }
 
     func sendKey(_ key: RemoteKey, command: RemoteKeyCommand = .click) async -> Bool {
@@ -312,7 +243,6 @@ actor SamsungWebSocketClient {
             return .failed("Соединение с ТВ не активно")
         }
 
-        // Wait briefly for an explicit ed.apps.launch or ms.error acknowledgement from Tizen.
         for _ in 0..<8 {
             try? await Task.sleep(for: .milliseconds(55))
             if pendingLaunchToken == token, let outcome = pendingLaunchOutcome {
@@ -354,7 +284,7 @@ actor SamsungWebSocketClient {
 
         let delegate = LocalTVTLSSessionDelegate(
             allowedHost: device.ipAddress,
-            allowedPort: Self.tizenSecurePort,
+            allowedPorts: [Self.tizenSecurePort],
             onOpen: { [weak self] in
                 Task {
                     await self?.handleSocketOpened(generation: generation)
@@ -368,8 +298,6 @@ actor SamsungWebSocketClient {
         )
 
         let config = URLSessionConfiguration.ephemeral
-        // Crucial: URLSessionWebSocketTask uses timeoutIntervalForRequest as an inactivity read timeout.
-        // Setting 300s prevents iOS from dropping idle TV WebSocket connections every few seconds.
         config.timeoutIntervalForRequest = 300
         config.timeoutIntervalForResource = 0
         config.waitsForConnectivity = false
@@ -479,7 +407,6 @@ actor SamsungWebSocketClient {
             }
             emit(.statusChanged(.connected))
 
-            // Automatically fetch exact installed apps & appIds on the connected TV.
             Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(250))
                 await self?.requestInstalledApps()
@@ -549,7 +476,6 @@ actor SamsungWebSocketClient {
     private func performKeepaliveTick(generation: UInt64) async {
         guard generation == connectionGeneration, isChannelConnected else { return }
 
-        // If traffic flowed in the last 18s, no ping needed right now.
         if ContinuousClock.now - lastActivityAt < .seconds(18) {
             return
         }
@@ -562,7 +488,6 @@ actor SamsungWebSocketClient {
             lastActivityAt = .now
         } else {
             consecutivePingFailures += 1
-            // Require 2 consecutive ping failures before tearing down so transient Wi-Fi hiccups don't drop the session.
             if consecutivePingFailures >= 2 {
                 isChannelConnected = false
                 tearDownSocket(resetReconnect: false)
@@ -629,7 +554,6 @@ actor SamsungWebSocketClient {
         reconnectTask?.cancel()
         reconnectAttempt += 1
 
-        // Fast first reconnect (0.6s), then smooth bounded backoff up to 15s.
         let delay: Double
         if reconnectAttempt == 1 {
             delay = 0.6

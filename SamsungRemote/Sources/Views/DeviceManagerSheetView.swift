@@ -5,8 +5,10 @@ struct DeviceManagerSheetView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var manualIP: String = ""
+    @State private var selectedBrand: TVBrand? = nil
     @State private var manualName: String = ""
     @State private var manualMAC: String = ""
+    @State private var manualSonyPSK: String = ""
     @State private var showAdvancedManual: Bool = false
 
     @State private var editingMACDevice: TVDevice?
@@ -57,7 +59,7 @@ struct DeviceManagerSheetView: View {
                     editingMACDevice = nil
                 }
             } message: {
-                Text("Укажите Wi-Fi или Ethernet MAC-адрес телевизора (Настройки → Поддержка → О телевизоре).")
+                Text("Укажите Wi-Fi или Ethernet MAC-адрес телевизора из настроек сети ТВ.")
             }
             .onAppear {
                 if viewModel.savedDevices.isEmpty && !viewModel.isScanning {
@@ -77,7 +79,7 @@ struct DeviceManagerSheetView: View {
             sectionHeader("Сохранённые ТВ", icon: "tv.fill")
 
             if viewModel.savedDevices.isEmpty {
-                Text("Нет сопряжённых телевизоров. Запустите поиск в Wi-Fi или добавьте IP-адрес вручную.")
+                Text("Нет сохранённых телевизоров. Запустите поиск в Wi-Fi или добавьте IP-адрес вручную.")
                     .font(.footnote)
                     .foregroundStyle(.white.opacity(0.55))
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -104,7 +106,7 @@ struct DeviceManagerSheetView: View {
                     Circle()
                         .fill(isOnline ? GlassPalette.onlineGreen.opacity(0.22) : Color.white.opacity(0.08))
                         .frame(width: 40, height: 40)
-                    Image(systemName: "tv")
+                    Image(systemName: device.brand.systemIcon)
                         .font(.body.weight(.semibold))
                         .foregroundStyle(isOnline ? GlassPalette.onlineGreen : .white.opacity(0.85))
                 }
@@ -115,15 +117,23 @@ struct DeviceManagerSheetView: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
+
+                        Text(device.brand.shortBadge)
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(GlassPalette.accentCyan)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(GlassPalette.accentCyan.opacity(0.14)))
+
                         if isActive {
                             Text(isOnline ? "Активен" : "Выбран")
                                 .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(isOnline ? GlassPalette.onlineGreen : GlassPalette.accentCyan)
-                                .padding(.horizontal, 7)
+                                .foregroundStyle(isOnline ? GlassPalette.onlineGreen : .white.opacity(0.8))
+                                .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(
                                     Capsule().fill(
-                                        (isOnline ? GlassPalette.onlineGreen : GlassPalette.accentCyan).opacity(0.16)
+                                        (isOnline ? GlassPalette.onlineGreen : Color.white).opacity(0.16)
                                     )
                                 )
                         }
@@ -136,9 +146,11 @@ struct DeviceManagerSheetView: View {
 
                     HStack(spacing: 8) {
                         Text("MAC: \(device.macAddress ?? "не указан")")
-                        Text("•")
-                        Text(hasToken ? "Токен сохранён" : "Нужно сопряжение")
-                            .foregroundStyle(hasToken ? GlassPalette.onlineGreen.opacity(0.85) : GlassPalette.warningAmber.opacity(0.9))
+                        if device.brand == .samsung || device.brand == .lg || device.brand == .sony {
+                            Text("•")
+                            Text(hasToken ? "Ключ сохранён" : "Нужно сопряжение")
+                                .foregroundStyle(hasToken ? GlassPalette.onlineGreen.opacity(0.85) : GlassPalette.warningAmber.opacity(0.9))
+                        }
                     }
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.white.opacity(0.45))
@@ -164,7 +176,7 @@ struct DeviceManagerSheetView: View {
                     Button {
                         Task { await viewModel.refreshMetadata(for: device) }
                     } label: {
-                        Label("Обновить имя и MAC (порт 8001)", systemImage: "arrow.clockwise")
+                        Label("Обновить данные ТВ", systemImage: "arrow.clockwise")
                     }
 
                     Button {
@@ -178,7 +190,7 @@ struct DeviceManagerSheetView: View {
                         Button {
                             viewModel.resetPairingToken(for: device)
                         } label: {
-                            Label("Сбросить токен Keychain", systemImage: "key.slash")
+                            Label("Сбросить ключ сопряжения", systemImage: "key.slash")
                         }
                     }
 
@@ -210,12 +222,12 @@ struct DeviceManagerSheetView: View {
         )
     }
 
-    // MARK: - SSDP Discovery
+    // MARK: - Multi-Brand Discovery
 
     private var discoverySection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                sectionHeader("Поиск в Wi-Fi (SSDP)", icon: "dot.radiowaves.left.and.right")
+                sectionHeader("Поиск в Wi-Fi (Все бренды)", icon: "dot.radiowaves.left.and.right")
                 Spacer()
                 Button {
                     viewModel.startDiscovery()
@@ -251,8 +263,8 @@ struct DeviceManagerSheetView: View {
                         .foregroundStyle(.white.opacity(0.5))
                     Text(
                         viewModel.isScanning
-                            ? "Отправка SSDP M-SEARCH (239.255.255.250:1900)…"
-                            : "Нажмите «Найти ТВ». Телевизор должен быть включён и подключён к той же сети Wi-Fi."
+                            ? "Поиск Samsung, LG, Roku, Sony, Philips и Google TV…"
+                            : "Нажмите «Найти ТВ». Поддерживаются Samsung, LG webOS, Roku, Sony Bravia, Philips и DIAL."
                     )
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.58))
@@ -273,9 +285,17 @@ struct DeviceManagerSheetView: View {
                                     .foregroundStyle(GlassPalette.accentCyan)
 
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(found.name)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.white)
+                                    HStack(spacing: 6) {
+                                        Text(found.name)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                        Text(found.brand.shortBadge)
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundStyle(GlassPalette.accentCyan)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Capsule().fill(GlassPalette.accentCyan.opacity(0.15)))
+                                    }
                                     Text("\(found.modelName) • \(found.ipAddress)")
                                         .font(.caption)
                                         .foregroundStyle(.white.opacity(0.62))
@@ -308,6 +328,15 @@ struct DeviceManagerSheetView: View {
             sectionHeader("Добавить по IP-адресу", icon: "number.square")
 
             VStack(spacing: 12) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        brandChip(title: "Авто", brand: nil)
+                        ForEach(TVBrand.allCases) { brand in
+                            brandChip(title: brand.shortBadge, brand: brand)
+                        }
+                    }
+                }
+
                 TextField("IP телевизора (например, 192.168.1.50)", text: $manualIP)
                     .keyboardType(.decimalPad)
                     .textInputAutocapitalization(.never)
@@ -319,6 +348,19 @@ struct DeviceManagerSheetView: View {
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
                             .fill(Color.white.opacity(0.08))
                     )
+
+                if selectedBrand == .sony {
+                    TextField("Pre-Shared Key (PSK, если включён на Sony)", text: $manualSonyPSK)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color.white.opacity(0.07))
+                        )
+                }
 
                 DisclosureGroup("Дополнительно (имя и MAC для WoL)", isExpanded: $showAdvancedManual) {
                     VStack(spacing: 10) {
@@ -360,13 +402,16 @@ struct DeviceManagerSheetView: View {
                         Task {
                             let ok = await viewModel.addOrUpdateDeviceByIP(
                                 ipAddress: manualIP,
+                                preferredBrand: selectedBrand,
                                 fallbackName: manualName,
-                                fallbackMAC: manualMAC
+                                fallbackMAC: manualMAC,
+                                sonyPSK: manualSonyPSK
                             )
                             if ok {
                                 manualIP = ""
                                 manualName = ""
                                 manualMAC = ""
+                                manualSonyPSK = ""
                                 dismiss()
                             }
                         }
@@ -396,16 +441,20 @@ struct DeviceManagerSheetView: View {
 
                     if viewModel.manualEntryError != nil && TVDevice.isValidIPv4(manualIP) {
                         Button {
+                            let chosenBrand = selectedBrand ?? .samsung
                             let ok = viewModel.saveOfflineDeviceManually(
                                 ipAddress: manualIP,
+                                brand: chosenBrand,
                                 name: manualName,
-                                model: "UE55DU8000UXCE",
-                                macAddress: manualMAC
+                                model: chosenBrand.displayName,
+                                macAddress: manualMAC,
+                                sonyPSK: manualSonyPSK
                             )
                             if ok {
                                 manualIP = ""
                                 manualName = ""
                                 manualMAC = ""
+                                manualSonyPSK = ""
                                 dismiss()
                             }
                         } label: {
@@ -422,6 +471,28 @@ struct DeviceManagerSheetView: View {
             .padding(14)
             .liquidGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous), shadowRadius: 10)
         }
+    }
+
+    private func brandChip(title: String, brand: TVBrand?) -> some View {
+        let isSelected = selectedBrand == brand
+        return Button {
+            selectedBrand = brand
+        } label: {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(isSelected ? .white : .white.opacity(0.62))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background {
+                    Capsule().fill(isSelected ? GlassPalette.accentCyan.opacity(0.32) : Color.white.opacity(0.08))
+                }
+                .overlay {
+                    if isSelected {
+                        Capsule().strokeBorder(GlassPalette.specularStroke, lineWidth: 0.8)
+                    }
+                }
+        }
+        .buttonStyle(.plain)
     }
 
     private func sectionHeader(_ title: String, icon: String) -> some View {
